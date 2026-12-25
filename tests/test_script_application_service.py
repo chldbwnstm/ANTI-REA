@@ -181,7 +181,7 @@ class RuntimeInventoryTests(_TmpCase):
 
 
 class ReceiptEvidenceTests(_TmpCase):
-    """``_command_evidence`` / ``_receipt_evidence`` (Windows-Job receipt binding)."""
+    """``_command_evidence`` / ``_receipt_evidence`` (platform cleanup receipt binding)."""
 
     def _receipt(self, engine_out, *, ordinal="001", rc=0, out=b"42\r\n", err=b"",
                  argv=None, clean=True, pid=4321):
@@ -199,6 +199,10 @@ class ReceiptEvidenceTests(_TmpCase):
                         "parent_exit_confirmed": True, "active_after": 0,
                         "status": "assigned_job_empty", "job_handle_closed": True},
         }
+        if os.name == "posix":
+            process["cleanup"] = {"method": "posix_process_group", "parent_pid": pid,
+                                  "parent_exit_confirmed": True,
+                                  "status": "group_absent" if clean else "group_kill_requested"}
         svc._create_json(receipt, process)
         entry = {
             "receipt_path": str(receipt), "receipt_sha256": svc._digest(receipt.read_bytes()),
@@ -244,7 +248,7 @@ class ReceiptEvidenceTests(_TmpCase):
         with self.assertRaises(ValueError):
             svc._command_evidence(entry, out, set(), {})
 
-    def test_rejects_unclean_windows_job_receipt(self):
+    def test_rejects_unclean_receipt(self):
         out = self._fresh_dir("eunclean")
         entry, _p, _r = self._receipt(out, clean=False)
         with self.assertRaises(ValueError):
@@ -265,7 +269,7 @@ class PythonFullVerifierTests(_TmpCase):
 
     The fixture builds a complete saved engine tree -- integration.json report,
     staging/preparation.json, the fixed runpy bootstrap, original/protected/
-    deployment/control runtime trees, synthetic Windows-Job receipts + logs, and
+    deployment/control runtime trees, synthetic platform cleanup receipts + logs, and
     the exact case/control summaries -- entirely from real service helpers and
     the real adapter's ``RUNPY_BOOTSTRAP``. Receipt bytes are synthetic; NO
     application, interpreter, compiler or subprocess is executed. Each tamper
@@ -299,6 +303,9 @@ class PythonFullVerifierTests(_TmpCase):
                    "cleanup": {"method": "windows_job", "job_assigned": True, "parent_pid": pid,
                                "parent_exit_confirmed": True, "active_after": 0,
                                "status": "assigned_job_empty", "job_handle_closed": True}}
+        if os.name == "posix":
+            process["cleanup"] = {"method": "posix_process_group", "parent_pid": pid,
+                                  "parent_exit_confirmed": True, "status": "group_absent"}
         receipt = self._w(eo / (name + ".process.json"), svc._encoded(process) + b"\n")
         return {"receipt_path": str(receipt), "receipt_sha256": svc._digest(receipt.read_bytes()),
                 "stdout_log": str(stdout), "stderr_log": str(stderr), "argv": list(argv),

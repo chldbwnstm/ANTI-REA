@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -100,6 +101,9 @@ def _compile_mixed_working(work_dir, raw):
 
 
 def _fake_process(stdout_path, *, returncode=0, cancelled=False, timed_out=False, cleanup=None):
+    if cleanup is None and os.name == "posix":
+        cleanup = {"method": "posix_process_group", "parent_pid": 123,
+                   "parent_exit_confirmed": True, "status": "group_absent"}
     return {"argv": ["node"], "returncode": returncode, "pid": 123, "timed_out": timed_out,
             "cancelled": cancelled, "seconds": 0.01, "stdout": str(stdout_path),
             "stderr": str(stdout_path) + ".err",
@@ -271,17 +275,16 @@ class LiveReferenceTests(_Base):
         self.assertIn("helper", res["error"])
         self.assertIsNone(res["reference"])
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows-Job cleanup gate is Windows-only")
     def test_cleanup_failure_fails_closed(self):
-        """On Windows the helper itself refuses reference_created when run_logged could
-        not verify an empty, closed kill-on-close Job for the child, and still surfaces
-        the failing cleanup verbatim for the caller."""
+        """Unverified cleanup must be recorded and block a successful reference."""
         src, raw = self.write_source(FIXTURE_TS)
 
         def wrapping_run_logged(command, directory, log_prefix, timeout, **kwargs):
             process = _real_run_logged(command, directory, log_prefix, timeout, **kwargs)
             process["cleanup"] = {"status": "job_termination_pending", "job_assigned": True,
                                   "active_after": 1, "parent_exit_confirmed": True, "job_handle_closed": False}
+            if os.name == "posix":
+                process["cleanup"]["status"] = "group_kill_requested"
             return process
 
         with mock.patch.object(tr, "run_logged", wrapping_run_logged):
@@ -290,7 +293,8 @@ class LiveReferenceTests(_Base):
         self.assertIn("cleanup", res["error"])
         self.assertIsNone(res["reference"])
         # The failing cleanup is surfaced verbatim for the caller/auditor.
-        self.assertEqual(res["process"]["cleanup"]["status"], "job_termination_pending")
+        self.assertEqual(res["process"]["cleanup"]["status"],
+                         "job_termination_pending" if os.name == "nt" else "group_kill_requested")
         self.assertIs(res["cleanup_verified"], False)
 
 

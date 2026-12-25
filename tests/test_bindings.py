@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -65,7 +66,7 @@ class GeneratedTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="antirea-bindings-")
         self.addCleanup(self.temporary.cleanup)
-        self.output = Path(self.temporary.name) / "generated"
+        self.output = Path(self.temporary.name).resolve() / "generated"
         self.result = generate_bindings(CONTRACT, self.output)
 
     def test_all_languages_are_separate_unvalidated(self):
@@ -162,7 +163,7 @@ class RealBindingsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="antirea-ffi-real-")
-        cls.base = Path(cls.temp.name)
+        cls.base = Path(cls.temp.name).resolve()
         cls.output = cls.base / "bindings"
         generate_bindings(CONTRACT, cls.output)
         cls.env = dict(os.environ)
@@ -206,11 +207,11 @@ class RealBindingsTests(unittest.TestCase):
         cls.temp.cleanup()
 
     @classmethod
-    def run_command(cls, argv, cwd=None, expected_exit=0):
+    def run_command(cls, argv, cwd=None, expected_exit=0, *, env=None):
         command={"argv":[str(item) for item in argv],"cwd":str(cwd or cls.base)}
         cls.evidence.setdefault("commands",[]).append(command)
         try:
-            result = subprocess.run(command["argv"], cwd=cwd or cls.base, env=cls.env,
+            result = subprocess.run(command["argv"], cwd=cwd or cls.base, env=cls.env if env is None else env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                     encoding="utf-8", errors="replace", timeout=90)
         except subprocess.TimeoutExpired:
@@ -365,16 +366,24 @@ class Program {
             "failed_load_retry": True, "pre_initialization_call_rejected": True,
             "successful_reinitialization_rejected": True}
 
+    def compile_jni(self, javac, bindings, adapter, *, required=False):
+        include = Path(javac).resolve().parents[1] / "include"
+        if sys.platform == "darwin" and javac == "/usr/bin/javac" and os.environ.get("JAVA_HOME"):
+            include = Path(os.environ["JAVA_HOME"]) / "include"
+        if not required and not (include / "jni.h").exists():
+            self.evidence["languages"]["java"] = {"status": "unavailable", "reason": "JNI development headers absent"}
+            self.skipTest("JNI headers absent")
+        self.assertTrue((include / "jni.h").is_file(), "installed JDK must provide JNI headers")
+        platform = {"win32": "win32", "darwin": "darwin"}.get(sys.platform, "linux")
+        self.assertTrue((include / platform / "jni_md.h").is_file(), "installed JDK must provide platform headers")
+        self.run_command([self.cc, "-shared", "-I" + str(include), "-I" + str(include / platform),
+                          bindings / "java/adapter.c", bindings / "common/antirea_bridge.c", "-o", adapter])
+
     def test_java(self):
         javac = self.available("java", "javac")
         java = self.available("java", "java")
-        include = Path(javac).resolve().parents[1] / "include"
-        if not (include / "jni.h").exists():
-            self.evidence["languages"]["java"] = {"status": "unavailable", "reason": "JNI development headers absent"}
-            self.skipTest("JNI headers absent")
         adapter = self.base / ("antirea_jni.dll" if os.name == "nt" else "libantirea_jni.so")
-        self.run_command([self.cc, "-shared", "-I" + str(include), "-I" + str(include / ("win32" if os.name == "nt" else "linux")),
-                          str(self.output / "java/adapter.c"), str(self.output / "common/antirea_bridge.c"), "-o", str(adapter)])
+        self.compile_jni(javac, self.output, adapter)
         source = self.base / "JavaTest.java"
         source.write_text('public class JavaTest { public static void main(String[] a) { NativeCore.initialize(a[0],a[1]); if(NativeCore.call_mix(0xffffffffL,0xffffffffL)!=-1L || NativeCore.call_echoU64(-1L)!=-1L || NativeCore.call_echoI64(Long.MIN_VALUE)!=Long.MIN_VALUE) throw new RuntimeException(); NativeCore.call_touch(); System.out.println("OK"); } }')
         self.run_command([javac, "-d", str(self.base), str(self.output / "java/NativeCore.java"), str(source)])
@@ -383,8 +392,6 @@ class Program {
     def test_jni_unicode_paths_and_invalid_utf16(self):
         javac = self.available("java", "javac")
         java = self.available("java", "java")
-        include = Path(javac).resolve().parents[1] / "include"
-        self.assertTrue((include / "jni.h").is_file(), "installed JDK must provide JNI headers")
         target = self.base / "jni_unicode"
         target.mkdir()
         directory = target / "owned-한-é-😀"
@@ -394,9 +401,7 @@ class Program {
         before = hashlib.sha256(library.read_bytes()).hexdigest()
         self.assertEqual(before, hashlib.sha256(self.core.read_bytes()).hexdigest())
         adapter = target / ("strict_jni.dll" if os.name == "nt" else "strict_jni.so")
-        self.run_command([self.cc, "-shared", "-I" + str(include),
-                          "-I" + str(include / ("win32" if os.name == "nt" else "linux")),
-                          self.output / "java/adapter.c", self.output / "common/antirea_bridge.c", "-o", adapter])
+        self.compile_jni(javac, self.output, adapter, required=True)
         # Construct supplementary characters inside the JVM. Some Windows Java
         # launchers pass command-line arguments through the legacy code page.
         source = target / "StrictPathTest.java"
@@ -462,20 +467,27 @@ public final class StrictPathTest {
         self.assertEqual(hashlib.sha256(library.read_bytes()).hexdigest(), before)
         self.evidence["jni_utf16_regressions"].update(kotlin="passed", hashes_unchanged=True)
 
-    def test_javascript(self):
-        node = self.available("javascript", "node")
-        version = self.run_command([node, "--version"]).removeprefix("v")
-        cache = Path(os.environ.get("LOCALAPPDATA", "")) / "node-gyp/Cache" / version
+    def compile_node(self, node, bindings):
+        if os.name == "nt":
+            version = self.run_command([node, "--version"]).removeprefix("v")
+            cache = Path(os.environ.get("LOCALAPPDATA", "")) / "node-gyp/Cache" / version
+        else:
+            cache = Path(node).resolve().parents[1]
         headers, import_lib = cache / "include/node", cache / "x64/node.lib"
         if not (headers / "node_api.h").exists() or (os.name == "nt" and not import_lib.exists()):
             self.evidence["languages"]["javascript"] = {"status": "unavailable", "reason": "installed Node-API headers/import library absent"}
             self.skipTest("Node-API development files absent; no download attempted")
-        addon = self.output / "javascript/antirea.node"
-        args = [self.cc, "-shared", "-I" + str(headers), str(self.output / "javascript/addon.c"),
-                str(self.output / "common/antirea_bridge.c"), "-o", str(addon)]
+        addon = bindings / "javascript/antirea.node"
+        link = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+        args = [self.cc, *link, "-I" + str(headers), bindings / "javascript/addon.c",
+                bindings / "common/antirea_bridge.c", "-o", addon]
         if os.name == "nt":
             args.append(str(import_lib))
         self.run_command(args)
+
+    def test_javascript(self):
+        node = self.available("javascript", "node")
+        self.compile_node(node, self.output)
         source = self.base / "node_test.js"
         source.write_text("const a=require(" + json.dumps(str(self.output / "javascript")) + ").load(" + json.dumps(str(self.core)) + ");\nif(a.call_mix(4294967295,4294967295)!==18446744073709551615n || a.call_echoI64(-9223372036854775808n)!==-9223372036854775808n) throw Error('wrong');\nfor(const bad of [-1n,18446744073709551616n,1]){let failed=false;try{a.call_echoU64(bad)}catch(e){failed=true}if(!failed)throw Error('range');}\na.call_touch();console.log('OK');", encoding="utf-8")
         self.passed("javascript", self.run_command([node, source]))
@@ -673,7 +685,7 @@ func main(){
         return compiler,flags,env
 
     def test_swift_protected_integer_binding(self):
-        """Swift caller to a protected integer DLL; separate from source protection."""
+        """Swift caller to a protected native integer library, including the Mac demo."""
         value=os.environ.get("ANTIREA_BINDINGS_SWIFT_REPORT")
         if not value:
             self.skipTest("owned native source report path not supplied")
@@ -684,16 +696,31 @@ func main(){
         path=native_build._no_links(Path(value))
         self.assertTrue(path.is_relative_to(ROOT/".runs"));self.assertNotIn("rea-analysis-reports",path.parts)
         raw=path.read_bytes();report=json.loads(raw)
-        self.assertIn(report["backend"],{"go_typed_native","swift_llvm_native"})
         self.assertEqual(report["status"],"artifact_created_unvalidated")
-        if "contract" in report:
-            contract=validate_contract(report["contract"])
+        if report["backend"] == "macos_native":
+            from antirea.projects import ProjectService
+            from samples.multilang.native.check_fixture import expected as native_expected
+            samples = ROOT / "samples/multilang/native"
+            self.assertIn(report["project"]["project_path"],
+                          {str(samples / lang / "project-macos.json") for lang in ("c", "cpp", "rust")})
+            service = ProjectService(ROOT)
+            plan_id = path.parent.parent.name
+            self.assertEqual(path, service.output_root / plan_id / "build/report.json")
+            contract_path = samples / "contract.json"
+            contract = validate_contract(json.loads(contract_path.read_text()))
+            validation = service.validate(plan_id, contract_path, random_cases=8)
+            self.assertEqual(validation["status"], "functional_samples_passed")
+            self.assertEqual(validation["build_report_sha256"], hashlib.sha256(raw).hexdigest())
         else:
-            contract_path=native_build._no_links(Path(report["contract_path"]))
-            self.assertTrue(contract_path.is_relative_to(path.parent))
-            self.assertEqual(hashlib.sha256(contract_path.read_bytes()).hexdigest(),report["artifact_hashes"][str(contract_path.relative_to(path.parent))])
-            contract=validate_contract(json.loads(contract_path.read_text()))
-        self.assertEqual(verify_source_contract(report,contract)["status"],"matched")
+            self.assertIn(report["backend"],{"go_typed_native","swift_llvm_native"})
+            if "contract" in report:
+                contract=validate_contract(report["contract"])
+            else:
+                contract_path=native_build._no_links(Path(report["contract_path"]))
+                self.assertTrue(contract_path.is_relative_to(path.parent))
+                self.assertEqual(hashlib.sha256(contract_path.read_bytes()).hexdigest(),report["artifact_hashes"][str(contract_path.relative_to(path.parent))])
+                contract=validate_contract(json.loads(contract_path.read_text()))
+            self.assertEqual(verify_source_contract(report,contract)["status"],"matched")
         artifacts=report["artifacts"]
         for artifact in artifacts.values():
             library=native_build._no_links(Path(artifact["path"]));self.assertTrue(library.is_relative_to(path.parent))
@@ -713,7 +740,10 @@ func main(){
             cases,counts=reference_cases([scalar[t][0] for t in parameters],8,10029+index)
             native=getattr(baseline,function["name"]);native.argtypes=[ct[t] for t in parameters];native.restype=ct[function["return_type"]]
             for row in cases:
-                expected.append(str(native(*row)))
+                reference = native(*row)
+                if report["backend"] == "macos_native":
+                    self.assertEqual(reference, native_expected(*row))
+                expected.append(str(reference))
                 arguments=','.join(f'{scalar[kind][1]}({v})' for kind,v in zip(parameters,row))
                 source_lines.append(f'print(core.call_{function["name"]}({arguments}))')
             entries.append({"export":function["name"],"total":len(cases),**counts})
@@ -811,8 +841,50 @@ func main(){
             self.compile_typescript(source)
         self.assertFalse(source.with_suffix(".js").exists())
 
+    def check_macos_consumers(self, output, protected, cases, check):
+        obj = output / "bridge.o"
+        self.run_command([self.cc, "-c", output / "common/antirea_bridge.c", "-o", obj])
+        for language, header, ext in (("c", "c/native_core.h", "c"), ("cpp", "cpp/native_core.hpp", "cpp")):
+            driver = output / ("main." + ext)
+            exe = output / (language + "_driver")
+            calls = "".join(f'printf("%llu\\n", (unsigned long long)ar_native_transform({x}u,{y}u));\n'
+                            for x, y in cases)
+            driver.write_text(f'#include <stdio.h>\n#include "{header}"\n'
+                              'int main(int n, char **v) { if(n!=2 || ar_load_library(v[1])) return 2;\n'
+                              + calls + 'return 0; }\n')
+            self.run_command([self.cc, driver, obj, "-o", exe])
+            check(language, [exe, protected])
+
+        driver, exe = output / "main.rs", output / "rust_driver"
+        calls = "".join(f'println!("{{}}", c.call_native_transform({x},{y}));\n' for x, y in cases)
+        driver.write_text('#[path="rust/native_core.rs"] mod core;\nfn main() {\n'
+                          'let c=core::NativeCore::load(std::path::Path::new(&std::env::args().nth(1).unwrap())).unwrap();\n'
+                          + calls + '}\n')
+        self.run_command([self.available("rust", "ar"), "rcs", output / "libantirea_bridge.a", obj])
+        self.run_command([self.available("rust", "rustc"), "--edition=2024", driver, "-L", output, "-o", exe])
+        check("rust", [exe, protected])
+
+        compiler, flags, env = self.swift_compiler_environment()
+        driver, exe = output / "main.swift", output / "swift_driver"
+        calls = "".join(f'print(c.call_native_transform({x},{y}))\n' for x, y in cases)
+        driver.write_text('let c = try NativeCore(libraryPath: CommandLine.arguments[1])\n' + calls)
+        self.run_command([compiler, *flags, "-I", output / "swift", output / "swift/NativeCore.swift",
+                          driver, obj, "-o", exe], env=env)
+        check("swift", [exe, protected], env=env)
+
+        compiler, env = self.go_compiler_environment()
+        target = output / "go_driver"
+        target.mkdir()
+        (target / "go.mod").write_text("module antirea/fixture\n\ngo 1.20\nrequire antirea/nativecore v0.0.0\n"
+                                       "replace antirea/nativecore => ../go\n")
+        calls = "".join(f'fmt.Println(c.Call_native_transform({x},{y}))\n' for x, y in cases)
+        (target / "main.go").write_text('package main\nimport("fmt";"os";core "antirea/nativecore")\n'
+                                        'func main(){c,e:=core.Load(os.Args[1]);if e!=nil{panic(e)}\n'
+                                        + calls + '}\n')
+        check("go", [compiler, "run", "-buildvcs=false", ".", protected], cwd=target, env=env)
+
     def test_z_protected_library_cross_language(self):
-        """Explicitly opt in with immutable already-built trusted baseline/protected DLLs."""
+        """Explicitly opt in with immutable already-built trusted native sample libraries."""
         protected_value = os.environ.get("ANTIREA_BINDINGS_PROTECTED")
         baseline_value = os.environ.get("ANTIREA_BINDINGS_BASELINE")
         if not protected_value or not baseline_value:
@@ -838,29 +910,30 @@ func main(){
                     "external_attack": "not_performed", "functional_validation_scope": "binding smoke, not exhaustive native validation"}
         self.evidence["protected_integration"] = evidence
 
-        def check(language, argv):
-            observed = self.run_command(argv).splitlines()
+        def check(language, argv, **kwargs):
+            observed = self.run_command(argv, **kwargs).splitlines()
             self.assertEqual(observed, expected, language)
             evidence["languages"][language] = {"status": "passed", "matched": len(cases), "total": len(cases)}
+
+        if sys.platform == "darwin":
+            from samples.multilang.native.check_fixture import expected as native_expected
+            self.assertEqual(expected, [str(native_expected(x, y)) for x, y in cases])
+            self.assertNotEqual(digests["baseline"], digests["protected"])
+            self.check_macos_consumers(output, protected, cases, check)
 
         source = self.base / "protected_python.py"
         source.write_text('import sys\nsys.path.insert(0,' + repr(str(output / "python")) + ')\nfrom native_core import NativeCore\nc=NativeCore(' + repr(str(protected)) + ')\nfor x,y in ' + repr(cases) + ': print(c.call_native_transform(x,y))\n', encoding="utf-8")
         check("python", [self.available("python", "python"), source])
 
         node = self.available("javascript", "node")
-        version = self.run_command([node, "--version"]).removeprefix("v")
-        cache = Path(os.environ.get("LOCALAPPDATA", "")) / "node-gyp/Cache" / version
-        self.run_command([self.cc, "-shared", "-I" + str(cache / "include/node"), str(output / "javascript/addon.c"),
-                          str(output / "common/antirea_bridge.c"), str(cache / "x64/node.lib"), "-o", str(output / "javascript/antirea.node")])
+        self.compile_node(node, output)
         source = self.base / "protected_node.js"
         source.write_text('const c=require(' + json.dumps(str(output / "javascript")) + ').load(' + json.dumps(str(protected)) + ');\nfor(const [x,y] of ' + json.dumps(cases) + ')console.log(c.call_native_transform(x,y).toString());\n')
         check("javascript", [node, source])
 
         javac = self.available("java", "javac")
-        include = Path(javac).resolve().parents[1] / "include"
-        adapter = output / "antirea_jni.dll"
-        self.run_command([self.cc, "-shared", "-I" + str(include), "-I" + str(include / "win32"),
-                          str(output / "java/adapter.c"), str(output / "common/antirea_bridge.c"), "-o", str(adapter)])
+        adapter = output / ("antirea_jni.dll" if os.name == "nt" else "libantirea_jni.so")
+        self.compile_jni(javac, output, adapter, required=True)
         source = output / "ProtectedTest.java"
         pairs = ",".join("{" + str(x) + "L," + str(y) + "L}" for x, y in cases)
         source.write_text('public class ProtectedTest { public static void main(String[] a) { NativeCore.initialize(a[0],a[1]); long[][] pairs={' + pairs + '};for(long[] p:pairs)System.out.println(Long.toUnsignedString(NativeCore.call_native_transform(p[0],p[1]))); } }')

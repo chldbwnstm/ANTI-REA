@@ -12,10 +12,11 @@ import os
 from pathlib import Path
 import re
 import sys
+import stat
 
 from . import native_build
 from .dotnet_frontend import _write, _hash, _mask, reference_cases
-from .process import run_logged
+from .process import posix_receipt_clean, run_logged
 
 
 class GoFrontendError(ValueError):
@@ -30,36 +31,47 @@ LIMITATIONS = [
     "Runtime division/remainder and dynamically signed shift counts are rejected instead of changing Go panic semantics.",
     "No machine-sized int/uint, multiple assignment/results, switch/range, goto, defer or compiler/build directives.",
     "All supplied functions must fit the typed subset; only selected roots and their direct helper closure are emitted.",
-    "Only the native DLL is a deployment candidate; source/C/IR/reference executables remain private evidence.",
+    "Only the native library is a deployment candidate; source/C/IR/reference executables remain private evidence.",
     "No automatic Go call-site rewriting; C-ABI integration is separate from direct algorithm protection.",
-    "Windows x64 only; sampled original-runtime equivalence is not a whole-language semantic proof or defense evaluation.",
+    "Windows x64 or explicitly selected Apple Silicon macOS; sampled original-runtime equivalence is not a whole-language semantic proof or defense evaluation.",
 ]
 
 
 def _tree_digest(home):
     """Compact pin of the distribution's source inputs, including embedded files."""
     digest = hashlib.sha256()
-    files = []
+    files, size = [], 0
+
+    def fail(exc):
+        raise GoFrontendError("Cannot inventory Go distribution") from exc
+
     for relative in ("src", "pkg/include"):
-        directory = home / relative
+        directory = native_build._no_links(home / relative)
         if not directory.is_dir():
             raise GoFrontendError("Incomplete portable Go source/include tree")
-        for directory_name, subdirs, names in os.walk(directory, followlinks=False):
-            for name in subdirs:
-                native_build._no_links(Path(directory_name) / name)
-            files.extend(native_build._no_links(Path(directory_name) / name) for name in names)
-    if len(files) > 20000 or sum(p.stat().st_size for p in files) > 512 * 1024 * 1024:
-        raise GoFrontendError("Go source inventory exceeds 20,000 files / 512 MiB")
+        for parent, subdirs, names in os.walk(directory, onerror=fail, followlinks=False):
+            # Check the ancestors once per directory, then lstat each child.
+            base = native_build._no_links(Path(parent))
+            for name in subdirs + names:
+                path = base / name
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise GoFrontendError("Linked Go compiler input")
+                if not stat.S_ISDIR(info.st_mode):
+                    if not stat.S_ISREG(info.st_mode):
+                        raise GoFrontendError("Nonregular Go compiler input")
+                    files.append(path)
+                    size += info.st_size
+                    if len(files) > 20000 or size > 512 * 1024 * 1024:
+                        raise GoFrontendError("Go source inventory exceeds 20,000 files / 512 MiB")
     for path in sorted(files):
-        if not path.is_file():
-            raise GoFrontendError("Nonregular Go compiler input")
         digest.update(path.relative_to(home).as_posix().encode() + b"\0" + bytes.fromhex(_hash(path)))
-    return {"sha256": digest.hexdigest(), "files": len(files), "bytes": sum(p.stat().st_size for p in files)}
+    return {"sha256": digest.hexdigest(), "files": len(files), "bytes": size}
 
 
-def _compiler():
+def _compiler(*, mac=False):
     repo = Path(__file__).resolve().parents[1]
-    config_path = native_build._no_links(repo / ".tools/go-toolchain.json")
+    config_path = native_build._no_links(repo / ".tools" / ("go-toolchain-macos.json" if mac else "go-toolchain.json"))
     if not config_path.is_file():
         raise GoFrontendError("Portable Go is not configured; no downloads are performed")
     config = native_build._read_json(config_path)
@@ -67,17 +79,18 @@ def _compiler():
         raise GoFrontendError("Go toolchain schema_version must be 1")
     home = native_build._no_links(Path(config["go_root"]))
     go = native_build._no_links(Path(config["go"]))
-    if not home.is_relative_to(repo / ".tools") or go != home / "bin/go.exe":
-        raise GoFrontendError("Portable Go must be under repository/.tools with its own bin/go.exe")
+    if not home.is_relative_to(repo / ".tools") or go != home / ("bin/go" if mac else "bin/go.exe"):
+        raise GoFrontendError("Portable Go must be under repository/.tools with its own Go executable")
     helper = repo / "tools/go_frontend/main.go"
-    tools = sorted((home / "pkg/tool/windows_amd64").glob("*.exe"))
-    if not tools or not (home / "pkg/tool/windows_amd64/compile.exe").is_file():
+    directory = home / "pkg/tool" / ("darwin_arm64" if mac else "windows_amd64")
+    tools = sorted(directory.glob("*" if mac else "*.exe"))
+    if not tools or not (directory / ("compile" if mac else "compile.exe")).is_file():
         raise GoFrontendError("Portable Go compiler tools missing")
     inputs = [config_path, go, home / "VERSION", home / "go.env", *tools, helper,
               Path(__file__).resolve(), Path(__file__).with_name("dotnet_frontend.py")]
     hashes = {str(native_build._no_links(p)): _hash(p) for p in inputs}
     return {"go": str(go), "go_root": str(home), "version": config.get("version"), "helper": str(helper),
-            "input_hashes": hashes, "distribution": _tree_digest(home)}
+            "input_hashes": hashes, "distribution": _tree_digest(home), **({"target": native_build.MAC_TARGET} if mac else {})}
 
 
 def inspect_project(project_path: Path) -> dict:
@@ -85,6 +98,12 @@ def inspect_project(project_path: Path) -> dict:
     if "rea-analysis-reports" in {p.casefold() for p in path.parts}:
         raise GoFrontendError("Incoming reports cannot be source projects")
     data = native_build._read_json(path)
+    target = data.pop("target", native_build.TARGET)
+    if target not in (native_build.TARGET, native_build.MAC_TARGET):
+        raise GoFrontendError("Unsupported native target")
+    mac = target == native_build.MAC_TARGET
+    if mac and (sys.platform != "darwin" or os.uname().machine != "arm64"):
+        raise GoFrontendError("macOS builds require an Apple Silicon host")
     if set(data) != {"schema_version", "name", "language", "sources", "functions"}:
         raise GoFrontendError("Expected exactly schema_version, name, language, sources and functions")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1 or data["language"] != "go":
@@ -110,14 +129,14 @@ def inspect_project(project_path: Path) -> dict:
         if selector["name"] in names or selector["export"] in exports:
             raise GoFrontendError("Duplicate function/export")
         names.add(selector["name"]); exports.add(selector["export"])
-    compiler = _compiler()
+    compiler = _compiler(mac=mac)
     return {"schema_version": 1, "name": data["name"], "language": "go", "project_path": str(path),
             "project_root": str(path.parent), "sources": list(map(str, sources)), "source_files": list(map(str, sources)),
             "selectors": selectors, "functions": [m["export"] for m in selectors],
             "exported_functions": [m["export"] for m in selectors],
             "input_hashes": native_build._snapshot([path.parent], [path]), "compiler": compiler,
             "compiler_inputs": compiler["input_hashes"], "compiler_inventory_sha256": compiler["distribution"]["sha256"],
-            "route_status": "available", "blockers": [], "experimental": True, "target": native_build.TARGET,
+            "route_status": "available", "blockers": [], "experimental": True, "target": target,
             "artifact": "shared_library", "target_executed": False, "typecheck_status": "deferred_to_build",
             "limitations": list(LIMITATIONS)}
 
@@ -275,10 +294,11 @@ class Emitter:
             return ["goto " + loop[0 if kind == "continue" else 1] + ";"]
         raise GoFrontendError("Unsupported typed statement: " + kind)
 
-    def emit(self):
+    def emit(self, *, target=native_build.TARGET, internal=False):
         method = self.method
         parameters = ", ".join(f"{TYPES[p['type']][1]} p{i}" for i, p in enumerate(method["parameters"])) or "void"
-        signature = f"__declspec(noinline) {TYPES[method['return_type']][1]} {self.symbols[method['name']]}({parameters})"
+        attribute = native_build.generated_c_attribute(target, internal)
+        signature = f"{attribute} {TYPES[method['return_type']][1]} {self.symbols[method['name']]}({parameters})"
         lines = [signature + " {"]
         for local in method["locals"]:
             lines.append(f"uint64_t {local['id']} = UINT64_C(0);")
@@ -296,6 +316,8 @@ def _environment(compiler, output):
     env.update(GOROOT=compiler["go_root"], GOENV="off", GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off", GOTELEMETRY="off",
         GOWORK="off", GO111MODULE="off", CGO_ENABLED="0", GOOS="windows", GOARCH="amd64",
         GOCACHE=str(cache / "cache"), GOPATH=str(cache / "path"), GOMODCACHE=str(cache / "mod"), GOTMPDIR=str(cache / "tmp"))
+    if compiler.get("target") == native_build.MAC_TARGET:
+        env.update(GOOS="darwin", GOARCH="arm64")
     return env
 
 
@@ -307,6 +329,8 @@ def _run(argv, output, report, stop, compiler, *, stdin=None, timeout=180):
         raise GoFrontendError("Owned process failed: " + result["stderr"])
     if os.name == "nt" and (result.get("cleanup", {}).get("status") != "assigned_job_empty" or not result["cleanup"].get("job_handle_closed")):
         raise GoFrontendError("Owned process cleanup unverified")
+    if os.name == "posix" and not posix_receipt_clean(result):
+        raise GoFrontendError("Owned process group cleanup unverified")
     return Path(result["stdout"]).read_text(encoding="utf-8-sig")
 
 
@@ -337,13 +361,29 @@ def _changed(inspection):
     return changed
 
 
-def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int = 1729) -> dict:
+def lower_methods(metadata, inspection):
+    selected, symbols, roots = resolve_closure(metadata, inspection["selectors"])
+    prototypes, bodies, methods = [], [], []
+    for name, method in selected.items():
+        proto, body = Emitter(method, symbols, selected).emit(target=inspection["target"], internal=name not in roots)
+        prototypes.append(proto); bodies.append(body)
+        methods.append({"name": name, "export": symbols[name], "is_root": name in roots,
+            "parameters": [p["type"] for p in method["parameters"]], "return_type": method["return_type"],
+            "owned_calls": method["calls"], "lowering": "go_types_fixed_width_unsigned_bit_patterns"})
+    text = "#include <stdint.h>\n/* Private generated typed Go lowering. */\n" + "\n".join(prototypes + bodies)
+    return text, methods, symbols, selected
+
+
+def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int | None = None) -> dict:
     root, source, output = map(native_build._no_links, map(Path, (workspace_root, project_path, output_dir)))
     if not source.is_relative_to(root):
         raise GoFrontendError("Source must stay within the explicit workspace")
     if output.exists() or not output.is_relative_to(root / ".runs") or output.is_relative_to(source.parent):
         raise GoFrontendError("Output must be fresh under workspace/.runs and outside the source project")
     inspection = inspect_project(source)
+    mac = inspection["target"] == native_build.MAC_TARGET
+    if seed is None:
+        seed = native_build.MAC_DEFAULT_SEED if mac else 1729
     stop = root / ".runs/defense-loop/STOP"
     if stop.exists():
         raise GoFrontendError("Defense STOP exists")
@@ -358,23 +398,13 @@ def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path,
         "target_executed": False, "commands": [], "published": False, "functional_evaluation": "not_performed",
         "external_attack_evaluation": "not_performed", "limitations": list(LIMITATIONS)}
     try:
-        helper = frontend / "go-inspect.exe"
+        helper = frontend / ("go-inspect" if mac else "go-inspect.exe")
         _run([compiler["go"], "build", "-trimpath", "-buildvcs=false", "-o", helper, compiler["helper"]], output, report, stop, compiler)
         metadata = json.loads(_run([helper, *inspection["sources"]], output, report, stop, compiler))
         _write(frontend / "metadata.json", metadata)
-        selected, symbols, roots = resolve_closure(metadata, inspection["selectors"])
-        prototypes, bodies, methods = [], [], []
-        for name, method in selected.items():
-            proto, body = Emitter(method, symbols, selected).emit()
-            prototypes.append(proto); bodies.append(body)
-            methods.append({"name": name, "export": symbols[name], "is_root": name in roots,
-                "parameters": [p["type"] for p in method["parameters"]], "return_type": method["return_type"],
-                "owned_calls": method["calls"], "lowering": "go_types_fixed_width_unsigned_bit_patterns"})
-        _write(generated / "core.c", "#include <stdint.h>\n/* Private generated typed Go lowering. */\n" + "\n".join(prototypes + bodies))
-        _write(generated / "scope.json", {"schema_version": 1, "core_roots": inspection["functions"],
-            "sensitive_functions": list(symbols.values()), "public_presentation": {}, "max_functions": 64})
-        _write(generated / "project.json", {"schema_version": 1, "name": inspection["name"], "language": "c",
-            "sources": ["core.c"], "functions": inspection["functions"], "scope_policy": "scope.json"})
+        text, methods, symbols, selected = lower_methods(metadata, inspection)
+        _write(generated / "core.c", text)
+        native_build.write_generated_project(generated, inspection, symbols)
         contract = {"schema_version": 1, "library_name": inspection["name"].replace("-", "_"), "calling_convention": "cdecl", "functions": []}
         for selector in inspection["selectors"]:
             method = selected[selector["name"]]
@@ -393,13 +423,16 @@ def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path,
             _write(copied, text); originals.append(copied)
         runner = reference / "reference_main.go"
         _write(runner, reference_source(selected, inspection["selectors"]))
-        executable = reference / "reference.exe"
+        executable = reference / ("reference" if mac else "reference.exe")
         _run([compiler["go"], "build", "-trimpath", "-buildvcs=false", "-o", executable, *originals, runner], output, report, stop, compiler)
         report.update(methods=methods, contract=contract, contract_path=str(frontend / "contract.json"),
             reference_executable={"path": str(executable), "sha256": _hash(executable)},
             reference_source_transform="package clause only, to main; original function bodies unchanged",
             frontend_artifact_hashes={str(p.relative_to(frontend)): _hash(p) for p in frontend.rglob("*") if p.is_file()})
-        native = native_build.build_project(generated / "project.json", output / "native", workspace_root=root, seed=seed)
+        if mac:
+            native = native_build.build_generated_project(inspection, output, workspace_root=root, seed=seed)
+        else:
+            native = native_build.build_project(generated / "project.json", output / "native", workspace_root=root, seed=seed)
         report.update(status=native["status"], native_report=str(output / "native/report.json"), native_report_sha256=_hash(output / "native/report.json"),
             artifacts=native.get("artifacts"), coverage={**(native.get("coverage") or {}), "exported_functions": inspection["functions"]},
             signature_ir={"path": str(output / "native/module.before.ll"), "sha256": native.get("artifact_hashes", {}).get("module.before.ll")})

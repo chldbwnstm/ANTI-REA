@@ -132,6 +132,18 @@ class GoFacadeBase(unittest.TestCase):
 
 
 class GenerateFacadeHappyTests(GoFacadeBase):
+    def test_apple_silicon_bridge_uses_only_staged_c_files(self):
+        producer = self.make_producer(*self.make_frontend())
+        producer["project"]["target"] = "aarch64-apple-darwin"
+        out = self.tmp / "generated"
+        result = gaf.generate_facade(producer, out)
+        self.assertEqual(result["c_sources"], ["_bindings/common/antirea_bridge.c"])
+        self.assertIn("_bindings/common/antirea_bridge.h", result["files"])
+        bridge, facade = [(out / path).read_text() for path in result["compile_sources"]]
+        self.assertIn('#include "antirea_bridge.c"', bridge)
+        self.assertNotIn("../common", bridge)
+        self.assertIn("//go:build darwin && arm64", facade)
+
     def test_generate_facade_fixed_schema(self):
         report = self.generate()
         self.assertEqual(set(report), FIXED_FIELDS)

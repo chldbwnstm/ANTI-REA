@@ -1,7 +1,7 @@
 """Explicit ordinary Go/Swift application integration around an owned native core.
 
-This route executes owned compiler/application inputs. Windows Job ownership is
-cleanup evidence, not an OS sandbox. A passing sample comparison is not an attack
+This route executes owned compiler/application inputs. Windows Job and POSIX
+process group records establish cleanup. They do not isolate untrusted code. A passing sample comparison is not an attack
 evaluation or a whole-language correctness proof.
 """
 from __future__ import annotations
@@ -13,8 +13,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 
 from . import bindings, jvm_app_integration as safe, process
+from .native_build import MAC_TARGET
 
 BACKENDS = {"go": "go_typed_native", "swift": "swift_llvm_native"}
 OK_BUILD = "artifact_created_unvalidated"
@@ -85,6 +87,28 @@ def _claim(path, digest, *, parent=None):
     if _sha(path) != digest:
         raise NativeIntegrateError("Input hash mismatch: " + str(path))
     return path
+
+
+def _verify_mac_go(report, root, directory):
+    from . import go_frontend, native_validate
+    project = report["project"]
+    if report["language"] != "go" or sys.platform != "darwin" or os.uname().machine != "arm64":
+        raise NativeIntegrateError("The macOS native application route requires Go on Apple Silicon")
+    frontend = directory / "frontend"
+    hashes = report["frontend_artifact_hashes"]
+    metadata = _claim(frontend / "metadata.json", hashes["metadata.json"])
+    core = _claim(frontend / "generated/core.c", hashes["generated/core.c"])
+    text, methods, _, _ = go_frontend.lower_methods(_json(metadata), project)
+    if (report["contract_path"] != str(frontend / "contract.json")
+            or text.encode() != safe._read_bytes_bounded(core)
+            or native_validate._reference_digest(methods) != native_validate._reference_digest(report["methods"])):
+        raise NativeIntegrateError("Go generated source or inlined helper evidence changed")
+    watched = {}
+    native_validate._verify_boundary_transit(report, report["coverage"], root, directory,
+                                             directory / "native/module.before.ll", watched)
+    if not native_validate._boundary_inputs_unchanged(watched):
+        raise NativeIntegrateError("Go nested native inputs changed")
+    return {str(core): hashes["generated/core.c"], str(metadata): hashes["metadata.json"]}
 
 
 def load_producer_report(report_path, *, workspace_root) -> dict:
@@ -172,12 +196,16 @@ def load_producer_report(report_path, *, workspace_root) -> dict:
             raise NativeIntegrateError("Swift compiler interface missing")
         ip = _claim(interface.get("path"), interface.get("sha256"), parent=path.parent)
         pins[str(ip)] = interface["sha256"]
+    mac = project.get("target") == MAC_TARGET
+    if mac:
+        pins.update(_verify_mac_go(report, root, path.parent))
+        selected = exports
     if (not isinstance(selected, list) or not selected or any(not isinstance(s, str) for s in selected)
             or not isinstance(coverage.get("selected_functions"), list)
             or set(selected) != set(coverage["selected_functions"])
             or not set(exports) <= set(selected)):
         raise NativeIntegrateError("Selected native closure does not match lowered roots and helpers")
-    if any(not coverage.get(key) for key in ("functions", "original_vm", "final_vm")):
+    if not mac and any(not coverage.get(key) for key in ("functions", "original_vm", "final_vm")):
         raise NativeIntegrateError("Native VM structure evidence missing")
     return {"report": report, "language": language, "backend": BACKENDS[language],
             "report_path": str(path), "report_sha256": pins[str(path)],
@@ -278,7 +306,12 @@ def _facade_manifest(producer, output) -> dict:
         if (not isinstance(values, list) or len(values) > 32 or len(set(values)) != len(values)
                 or any(v not in files or _relative(v).suffix != suffix for v in values)):
             raise NativeIntegrateError("Invalid facade compile source inventory")
-    if not result["compile_sources"] or (language == "go" and (result["c_sources"] or result["include_dirs"])):
+    mac = producer["project"].get("target") == MAC_TARGET
+    go_c = ["_bindings/common/antirea_bridge.c"] if mac else []
+    go_inc = ["_bindings/common"] if mac else []
+    if not result["compile_sources"] or (language == "go" and (
+            result["c_sources"] != go_c or result["include_dirs"] != go_inc
+            or (mac and "_bindings/common/antirea_bridge.h" not in files))):
         raise NativeIntegrateError("Missing facade sources or unexpected Go native bridge")
     if language == "swift" and (len(result["c_sources"]) != 1 or not result["include_dirs"]):
         raise NativeIntegrateError("Swift requires one trusted C bridge and its module directory")
@@ -312,7 +345,9 @@ def _facade_manifest(producer, output) -> dict:
     return result
 
 
-def _base_env(output):
+def _base_env(output, *, mac=False):
+    if mac:
+        return safe._mac_env(output)
     windows = Path(os.environ.get("SystemRoot", "C:/Windows"))
     tmp, home = safe._private_dirs(output)
     return {"SystemRoot": str(windows), "windir": str(windows), "SystemDrive": windows.drive,
@@ -323,18 +358,19 @@ def _base_env(output):
             "PROCESSOR_ARCHITECTURE": "AMD64"}
 
 
-def _compiler(language):
+def _compiler(language, *, mac=False):
     module = importlib.import_module(".%s_frontend" % language, __package__)
-    compiler = module._compiler()
+    compiler = module._compiler(mac=True) if mac else module._compiler()
     if compiler.get("blockers"):
         raise NativeIntegrateError("Installed language compiler is incomplete")
     return compiler
 
 
-def _receipt(proc, prefix, seen):
+def _receipt(proc, prefix, seen, *, mac=False):
     record = _safe_call(safe._persisted_receipt, proc, prefix)
-    if proc != record["parsed"] or not safe._strict_receipt_clean(record["parsed"]):
-        raise NativeIntegrateError("Returned/persisted child receipt mismatch or unclean Windows Job")
+    if proc != record["parsed"] or not safe._strict_receipt_clean(record["parsed"], mac=mac):
+        cleanup = "POSIX process group" if mac else "Windows Job"
+        raise NativeIntegrateError("Returned/persisted child receipt mismatch or unclean " + cleanup)
     for key, raw in (("stdout_log", "stdout"), ("stderr_log", "stderr")):
         if str(_path(record[key])) != str(_path(record["parsed"].get(raw))):
             raise NativeIntegrateError("Child raw log path mismatch")
@@ -365,7 +401,10 @@ def _copy(source, destination, pins):
     return destination
 
 
-def _deployment(directory, allowlist, forbidden):
+def _deployment(directory, allowlist, forbidden, *, mac=False):
+    executable, core = ("app", "libprotected.dylib") if mac else ("app.exe", "protected.dll")
+    if mac and (set(allowlist) != {executable, core} or not os.access(directory / executable, os.X_OK)):
+        raise NativeIntegrateError("Expected an executable app and a protected dylib")
     inventory = _safe_call(safe._tree_inventory, directory)
     if set(inventory) != set(allowlist) or len(allowlist) != len(set(allowlist)):
         raise NativeIntegrateError("Deployment does not have exactly the reviewed allowlist")
@@ -373,12 +412,12 @@ def _deployment(directory, allowlist, forbidden):
     for name in sorted(allowlist):
         path = directory / _relative(name)
         sha = _sha(path)
-        if path.suffix.lower() not in (".dll", ".exe") or sha in forbidden:
+        if (not mac and path.suffix.lower() not in (".dll", ".exe")) or sha in forbidden:
             raise NativeIntegrateError("Deployment contains forbidden original/private content")
         rows.append({"relative_path": name, "sha256": sha, "bytes": path.stat().st_size})
     return {"path": str(directory), "files": rows, "allowlist": sorted(allowlist), "forbidden_absent": True,
-            "executable": "app.exe", "native_core": "protected.dll",
-            "runtime_files": sorted(set(allowlist) - {"app.exe", "protected.dll"})}
+            "executable": executable, "native_core": core,
+            "runtime_files": sorted(set(allowlist) - {executable, core})}
 
 
 def _swift_module_maps(compiler, sdk_env, output, pins):
@@ -451,16 +490,20 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
         raise NativeIntegrateError("timeout_seconds must be 1..600")
     root, output = _path(workspace_root), _path(output_dir)
     stop = root / ".runs/defense-loop/STOP"
-    if (os.name != "nt" or not output.is_relative_to(root / ".runs") or output == root / ".runs"
+    if (not output.is_relative_to(root / ".runs") or output == root / ".runs"
             or output.exists() or stop.exists()):
-        raise NativeIntegrateError("Requires fresh private Windows output and no defense STOP")
+        raise NativeIntegrateError("Requires fresh private output and no defense STOP")
     trusted = safe._normalize_trusted_inputs(trusted_inputs)
     safe._verify_trusted_inputs(trusted, workspace_root=root, phase="preflight")
     pinned = load_producer_report(producer_report_path, workspace_root=root)
     spec = load_integration_spec(integration_spec_path, workspace_root=root, pinned=pinned)
     cases = load_application_contract(application_contract_path, workspace_root=root)
     language, report = pinned["language"], pinned["report"]
-    compiler = _compiler(language)
+    mac = report["project"].get("target") == MAC_TARGET
+    if not mac and os.name != "nt":
+        raise NativeIntegrateError("Windows native applications require Windows")
+    exe, library = ("app", "libprotected.dylib") if mac else ("app.exe", "protected.dll")
+    compiler = _compiler(language, mac=mac)
     if compiler != report["project"].get("compiler"):
         raise NativeIntegrateError("Installed compiler differs from the producer snapshot")
     pins = {**pinned["pins"], spec["path"]: spec["sha256"], cases["path"]: cases["sha256"],
@@ -488,7 +531,7 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
         _verify_pins(pins, stop)
         _verify_source_tree(Path(pinned["project_root"]), pinned["source_hashes"])
         # Go's stdlib/tool inventory is a content digest, not merely the go.exe hash.
-        if language == "go" and _compiler("go") != compiler:
+        if language == "go" and _compiler("go", mac=mac) != compiler:
             raise NativeIntegrateError("Go compiler/standard library inventory changed")
 
     def child(argv, cwd, env, metadata, prep=False):
@@ -498,7 +541,7 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
         prefix = output / "logs" / ("%03d" % ordinal)
         proc = process.run_logged(list(map(str, argv)), cwd, prefix, timeout_seconds,
                                   env=env, cancel_file=stop)
-        record = _receipt(proc, prefix, seen)
+        record = _receipt(proc, prefix, seen, mac=mac)
         target = result["preparation_commands"] if prep else result["comparison"]["commands"]
         target.append({**metadata, **record})
         for key in ("receipt_path", "stdout_log", "stderr_log"):
@@ -529,9 +572,9 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
             # Go explicit file lists must all be in one directory. Swift uses the
             # same staging layout; trusted modulemap/header stays in generated/.
             facade_sources.append(_copy(file, protected / file.name, pins))
-        dll = _copy(pinned["artifacts"]["protected"]["path"], protected / "protected.dll", pins)
+        dll = _copy(pinned["artifacts"]["protected"]["path"], protected / library, pins)
         runtime = []
-        env = _base_env(output)
+        env = _base_env(output, mac=mac)
         original_argv, protected_argv = [], []
         if language == "go":
             go_root = compiler["go_root"]
@@ -543,9 +586,13 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
                 directory = output / value
                 directory.mkdir()
                 env[key] = str(directory)
+            if mac:
+                env.update(GOOS="darwin", GOARCH="arm64")
+                for name in ("antirea_bridge.c", "antirea_bridge.h"):
+                    _copy(generated / "_bindings/common" / name, protected / name, pins)
             base = [compiler["go"], "build", "-trimpath", "-buildvcs=false"]
-            original_argv = [*base, "-o", original / "app.exe", *original_sources]
-            protected_argv = [*base, "-o", protected / "app.exe", *apps, *facade_sources]
+            original_argv = [*base, "-o", original / exe, *original_sources]
+            protected_argv = [*base, "-o", protected / exe, *apps, *facade_sources]
         else:
             native_tools = safe._discover_native_toolchain(root)
             pins.update(native_tools["tool_hashes"])
@@ -586,9 +633,9 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
                 module_maps = _swift_module_maps(compiler, capture["sdk_env"], output, pins)
                 base.extend(module_maps["flags"])
                 result["swift_private_module_maps"] = module_maps
-            original_argv = [*base, *original_sources, "-o", original / "app.exe"]
+            original_argv = [*base, *original_sources, "-o", original / exe]
             includes = [item for rel in facade["include_dirs"] for item in ("-I", generated / rel)]
-            protected_argv = [*base, *includes, *apps, *facade_sources, obj, "-o", protected / "app.exe"]
+            protected_argv = [*base, *includes, *apps, *facade_sources, obj, "-o", protected / exe]
             for name, value in compiler["runtime_files"].items():
                 if Path(name).name != name or not name.lower().endswith(".dll") or name.lower() == "protected.dll":
                     raise NativeIntegrateError("Invalid Swift runtime deployment filename")
@@ -599,20 +646,22 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
                for p in protected_argv):
             raise NativeIntegrateError("Original core entered protected compiler argv")
         for arm, argv, cwd in (("original", original_argv, original), ("protected", protected_argv, protected)):
+            if mac and arm == "protected":
+                env.update(CGO_ENABLED="1", CC="/usr/bin/clang")
             child(argv, cwd, env, {"label": "compile-" + arm, "kind": "compile",
                                   "tool": str(argv[0]), "cwd": str(cwd)}, prep=True)
-            pins[str(cwd / "app.exe")] = _sha(cwd / "app.exe")
+            pins[str(cwd / exe)] = _sha(cwd / exe)
         result["staging"] = {"native_core_sha256": _sha(dll),
                              "application_source_hashes": {r["path"]: r["sha256"] for r in spec["application_sources"]},
                              "original_core_excluded_from_protected_compile": True}
-        run_env = _base_env(output / "execution")
+        run_env = _base_env(output / "execution", mac=mac)
         for case in cases["cases"]:
             results = {}
             for arm, directory in (("original", original), ("protected", protected)):
                 child_env = dict(run_env)
                 if arm == "protected":
                     child_env["ANTIREA_NATIVE_CORE"] = str(dll)
-                results[arm] = child([directory / "app.exe", *case["args"]], directory, child_env,
+                results[arm] = child([directory / exe, *case["args"]], directory, child_env,
                     {"label": "case:" + case["label"] + ":" + arm, "kind": "case_arm",
                      "arm": arm, "case_label": case["label"], "control": None})
             match = results["original"] == results["protected"] == case["expect"]
@@ -624,22 +673,24 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
         for control in ("missing_core", "unset_core"):
             child_env = dict(run_env)
             if control == "missing_core":
-                absent = output / "absent" / "missing.dll"
+                absent = output / "absent" / library
                 if absent.exists():
                     raise NativeIntegrateError("Missing-core control path unexpectedly exists")
                 child_env["ANTIREA_NATIVE_CORE"] = str(absent)
-            value = child([protected / "app.exe", *control_case["args"]], protected, child_env,
+            value = child([protected / exe, *control_case["args"]], protected, child_env,
                           {"label": "control:" + control, "kind": "control", "control": control,
                            "arm": None, "case_label": None})
             if value["returncode"] == 0:
                 raise NativeIntegrateError("Protected app succeeded without native core: " + control)
         deployment = output / "deployment"
         deployment.mkdir()
-        for name in ["app.exe", "protected.dll", *runtime]:
+        for name in [exe, library, *runtime]:
             _copy(protected / name, deployment / name, pins)
-        forbidden = {pinned["artifacts"]["baseline"]["sha256"], _sha(original / "app.exe"),
+        if mac:
+            (deployment / exe).chmod(0o755)
+        forbidden = {pinned["artifacts"]["baseline"]["sha256"], _sha(original / exe),
                      *(pinned["source_hashes"].values()), _sha(pinned["report_path"])}
-        result["deployment"] = _deployment(deployment, ["app.exe", "protected.dll", *runtime], forbidden)
+        result["deployment"] = _deployment(deployment, [exe, library, *runtime], forbidden, mac=mac)
         check()
         safe._verify_trusted_inputs(trusted, workspace_root=root, phase="postflight")
         result["comparison"].update(status="producer_bound_integration_passed", all_match=True,

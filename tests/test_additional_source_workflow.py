@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -25,8 +26,9 @@ def _sha256(path):
 class AdditionalSourceWorkflowTests(unittest.TestCase):
     def exercise(self, language, backend):
         root = Path(__file__).resolve().parents[1]
-        fixture = root / "samples/multilang" / language
-        contract_path = fixture / "contract.json"
+        go_app = language == "go" and sys.platform == "darwin"
+        fixture = root / "samples/multilang" / ("go_application" if go_app else language)
+        contract_path = fixture / ("native-contract.json" if go_app else "contract.json")
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
         exports = {entry["name"] for entry in contract["functions"]}
         bridge = DefenseBridge(SimpleNamespace(root=root))
@@ -58,7 +60,9 @@ class AdditionalSourceWorkflowTests(unittest.TestCase):
             self.assertIn("result", initialized)
             self.assertIsNone(bridge.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
 
-            plan = call("protection_source_plan", project_path=str(fixture / "project.json"))
+            mac = sys.platform == "darwin" and language in {"go", "java", "kotlin"}
+            manifest = "project-macos.json" if mac else "project.json"
+            plan = call("protection_source_plan", project_path=str(fixture / manifest))
             self.assertEqual(plan["status"], "planned")
             plan_dir = Path(plan["output_dir"]).parent
             self.assertTrue(plan_dir.is_relative_to(root / ".runs/source-protection"))
@@ -142,6 +146,17 @@ class AdditionalSourceWorkflowTests(unittest.TestCase):
                 # no CLR/JVM source-to-native reference stage is involved.
                 self.assertFalse(validated.get("source_reference_required", False))
                 record["source_reference"] = {"required": False, "status": "original_script_baseline_compared"}
+            if go_app:
+                integrated = call("protection_source_integrate", plan_id=plan["plan_id"],
+                                  integration_spec_path=str(fixture / "integration.json"),
+                                  contract_path=str(fixture / "application-contract.json"))
+                self.assertEqual(integrated["status"], "native_application_samples_passed", integrated)
+                self.assertTrue(integrated["child_evidence_authentic"])
+                bundle = integrated["deployment_bundle"]
+                self.assertEqual(set(Path(bundle["path"]).iterdir()),
+                                 {Path(bundle["path"]) / name for name in ("app", "libprotected.dylib")})
+                self.assertTrue(os.access(Path(bundle["path"]) / "app", os.X_OK))
+                record["integration_id"] = integrated["integration_id"]
             self.assertEqual(_sha256(build_report), record["build_report_sha256"])
             record["status"] = "passed"
         except BaseException as exc:
@@ -174,6 +189,7 @@ class AdditionalSourceWorkflowTests(unittest.TestCase):
         self.exercise("go", "go_typed_native")
 
     @unittest.skipUnless(os.environ.get("ANTIREA_RUN_GO_SWIFT_E2E") == "1", "explicit Go/Swift toolchain execution opt-in required")
+    @unittest.skipIf(sys.platform == "darwin", "Apple Swift uses tests.test_native_macos direct route")
     def test_actual_swift_source_via_llvm_native_vm(self):
         self.exercise("swift", "swift_llvm_native")
 

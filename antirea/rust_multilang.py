@@ -48,22 +48,30 @@ def shared_library_filename(stem: str = "protected.rust", *, os_name: str | None
 
 
 def ensure_rust_cli(workspace_root: Path) -> Path:
-    cli_path = workspace_root / "rust/target/release" / rust_cli_binary_name()
-    if cli_path.is_file():
-        return cli_path
     manifest = workspace_root / "rust/Cargo.toml"
     if not manifest.is_file():
+        cli_path = workspace_root / "rust/target/release" / rust_cli_binary_name()
+        if cli_path.is_file():
+            return cli_path
         raise FileNotFoundError(f"Rust workspace manifest not found: {manifest}")
+    # Cargo reports the executable even on cache hits and with a custom target-dir.
     proc = subprocess.run(
-        ["cargo", "build", "--release", "--manifest-path", str(manifest)],
+        ["cargo", "build", "--release", "--locked", "--bin", "antirea-cli",
+         "--message-format=json-render-diagnostics", "--manifest-path", str(manifest)],
         cwd=str(workspace_root),
         capture_output=True,
         text=True,
         timeout=600,
     )
-    if proc.returncode != 0 or not cli_path.is_file():
+    if proc.returncode != 0:
         raise RuntimeError(f"cargo build --release failed: {proc.stderr or proc.stdout}")
-    return cli_path
+    for line in proc.stdout.splitlines():
+        artifact = json.loads(line)
+        if artifact.get("reason") == "compiler-artifact" and artifact.get("executable"):
+            cli_path = Path(artifact["executable"])
+            if cli_path.name == rust_cli_binary_name() and cli_path.is_file():
+                return cli_path
+    raise RuntimeError("Cargo did not report a usable antirea-cli executable")
 
 
 def resolve_native_stage_dir(output_dir: Path) -> Path:
@@ -301,7 +309,7 @@ def compile_and_link_rust_multilang(
         clangxx_bin = shutil.which("clang++") or "clang++"
         posix_cmd = [clangxx_bin, "-shared", str(protected_obj), str(staticlib_path), "-o", str(rust_dll)]
         if target_triple:
-            posix_cmd.extend(["--target", target_triple])
+            posix_cmd.append(f"--target={target_triple}")
         link_proc = subprocess.run(
             posix_cmd,
             cwd=str(workspace_root),

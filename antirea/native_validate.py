@@ -17,10 +17,12 @@ import re
 import statistics
 import sys
 import time
+from typing import NamedTuple
 
 from .bindings import validate_contract
 from .native_abi import verify_integer_abi
-from .process import run_logged
+from .native_build import MAC_TARGET
+from .process import posix_receipt_clean, run_logged
 from .protectors import _no_links, _read, _json
 
 
@@ -434,11 +436,15 @@ def _verify_direct_reference_provenance(report, root, directory, exports, artifa
     except (native_build.NativeBuildError, OSError) as exc:
         raise ValueError("original reference project manifest failed re-inspection: " + str(exc)) from exc
     language = inspected.get("language")
-    if language not in {"c", "cpp", "rust"}:
+    if language not in {"c", "cpp", "rust"} and not (
+            language == "swift" and inspected.get("backend") == "macos_native"):
         raise ValueError("original reference direct route requires a c/cpp/rust manifest")
     if _reference_digest(project) != _reference_digest(inspected):
         raise ValueError("original reference recorded project differs from the inspected manifest")
     watched.update(inspected["input_hashes"])
+    if inspected.get("backend") == "macos_native":
+        from .native_macos import verify_reference
+        return verify_reference(report, root, directory, exports, artifacts, watched)
     inspected_sources = inspected["sources"]
     value = report.get("original_reference_provenance")
     if (not isinstance(value, dict) or type(value.get("schema_version")) is not int or value["schema_version"] != 1
@@ -609,12 +615,33 @@ def _verify_reply(reply, contract, cases):
     return reply
 
 
+class _PinnedCompiler(NamedTuple):
+    sha256: str
+    hardlink_count: int
+
+
+def _watch_macos_compilers(watched, native):
+    # Only after native_macos.verify_reference has matched a fresh local
+    # ProjectService toolchain. Apple ships xcrun launchers as hard links.
+    launchers = {"clang", "clangxx", "ld", "swiftc", "cargo", "rustc", "python_executable"}
+    for name, tool in native["toolchain"]["tools"].items():
+        if name in launchers and tool["hardlink_count"] > 1:
+            watched[tool["path"]] = _PinnedCompiler(tool["sha256"], tool["hardlink_count"])
+
+
 def _boundary_inputs_unchanged(watched):
     """Check private evidence and the trusted parser, never follow replacement links."""
     try:
         for name, digest in watched.items():
             path = Path(name)
-            _no_links(path)
+            if isinstance(digest, _PinnedCompiler):
+                from .native_build import _no_links as _no_reparse
+                _no_reparse(path)
+                if not path.is_file() or path.stat().st_nlink != digest.hardlink_count:
+                    return False
+                digest = digest.sha256
+            else:
+                _no_links(path)
             if _hash(path) != digest:
                 return False
         return True
@@ -749,6 +776,10 @@ def _verify_boundary_transit(report, coverage, root, directory, signature_ir, wa
         return _reference_digest(left) == _reference_digest(right)
 
     native_report_descriptor = None
+    mac = isinstance(report.get("project"), dict) and report["project"].get("target") == MAC_TARGET
+    if mac and report.get("backend") in {"dotnet_il_native", "jvm_bytecode_native", "go_typed_native"}:
+        if "native_report" not in report:
+            raise ValueError("macOS composed frontend requires its private native report")
     if "native_report" in report or "native_report_sha256" in report:
         if _cpp_mapping_present(report, coverage):
             raise ValueError("C++ symbol mapping is not a composed-frontend backend")
@@ -789,6 +820,17 @@ def _verify_boundary_transit(report, coverage, root, directory, signature_ir, wa
                 raise ValueError("composed frontend boundary metadata differs from its native report")
         watched[str(native_path)] = digest
         native_report_descriptor = {"path": str(native_path), "sha256": digest}
+        if native.get("backend") == "macos_native" or mac:
+            from .native_macos import inspect_generated
+            if not mac or native.get("backend") != "macos_native":
+                raise ValueError("macOS generated target differs from the native report")
+            generated = inspect_generated(report["project"], directory, root)
+            if not same_json(native.get("project"), generated):
+                raise ValueError("macOS generated project differs from the reviewed input")
+            watched.update(report["project"]["input_hashes"])
+            _verify_direct_reference_provenance(native, root, native_path.parent,
+                                                set(generated["functions"]), native["artifacts"], watched)
+            _watch_macos_compilers(watched, native)
         report, coverage, directory = native, native["coverage"], native_path.parent
     version = coverage.get("schema_version", 1)
     mapping_present = _cpp_mapping_present(report, coverage)
@@ -800,6 +842,9 @@ def _verify_boundary_transit(report, coverage, root, directory, signature_ir, wa
     if version == 1:
         if "boundary_transit" in report or "boundary_transit" in coverage:
             raise ValueError("boundary transit evidence requires coverage schema 2")
+        if report.get("backend") == "macos_native":
+            return {"status": "no_boundaries", "coverage_schema_version": 1,
+                    "qualification": "All defined macOS integer exports were explicitly selected."}
         return {"status": "legacy_unverified", "coverage_schema_version": 1,
                 "qualification": "Historical coverage; parsed boundary transit was not independently verified."}
     descriptor = report.get("boundary_transit")
@@ -1033,17 +1078,20 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root,
     # frontends also have manifests, but compare their original runtime separately.
     # Neither a forged backend nor a forged recorded language exempts a native manifest.
     route_hashes = {}
-    native_languages = {"c", "cpp", "rust"}
-    direct_native_route = isinstance(project, dict) and project.get("language") in native_languages
+    def is_direct(value):
+        return isinstance(value, dict) and (value.get("language") in {"c", "cpp", "rust"} or
+                (value.get("language") == "swift" and value.get("target") == MAC_TARGET))
+
+    direct_native_route = is_direct(project)
     if isinstance(project, dict) and isinstance(project.get("project_path"), str):
         manifest = _artifact_path(root, root, project["project_path"])
         manifest_bytes = _read(manifest, 1024 * 1024)
         manifest_value = _json(manifest_bytes)
         if not isinstance(manifest_value, dict):
             raise ValueError("original reference route requires a project manifest object")
-        direct_native_route = direct_native_route or manifest_value.get("language") in native_languages
+        direct_native_route = direct_native_route or is_direct(manifest_value)
         route_hashes[str(manifest)] = hashlib.sha256(manifest_bytes).hexdigest()
-    reference_required = report.get("backend") == "compile_database_native" or direct_native_route
+    reference_required = report.get("backend") in ("compile_database_native", "macos_native") or direct_native_route
     required_arms = ("original_reference", "baseline", "protected") if reference_required else ("baseline", "protected")
     signature_hashes = {str(original_ir): expected_ir_hash, **route_hashes}
     reference_abi = None
@@ -1084,7 +1132,14 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root,
         reference_provenance = _verify_reference_provenance(report, root, report_path.parent, selected, artifacts, reference_evidence_hashes)
     else:
         reference_provenance = _verify_direct_reference_provenance(report, root, report_path.parent, selected, artifacts, reference_evidence_hashes)
+    if report.get("backend") == "macos_native" and project.get("language") == "swift":
+        from .native_macos import _swift_contract
+        if _swift_contract(report_path.parent, project["functions"])["functions"] != contract["functions"]:
+            raise ValueError("Swift validation contract differs from compiler-produced public interface")
     boundary_evidence_hashes = {}
+    if report.get("backend") == "macos_native":
+        boundary_evidence_hashes.update(reference_evidence_hashes)
+        _watch_macos_compilers(boundary_evidence_hashes, report)
     boundary_evidence = _verify_boundary_transit(report, coverage, root, report_path.parent,
                                                 original_ir, boundary_evidence_hashes)
     stop = root / ".runs" / "defense-loop" / "STOP"
@@ -1116,7 +1171,7 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root,
         result["original_reference_signature_ir"] = reference_signature
         result["original_reference_provenance"] = reference_provenance
         result["original_reference_evidence_hashes"] = reference_evidence_hashes
-        result["limitations"].append("Original compilation reference is a separately source-compiled DLL, not proof of full application/link semantics.")
+        result["limitations"].append("Original compilation reference is a separately source-compiled shared library, not proof of full application/link semantics.")
     try:
         replies = {}
         for arm, artifact in artifacts.items():
@@ -1137,6 +1192,8 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root,
                     result["status"] = "timed_out"
                 raise ValueError(arm + " worker failed, timed out or was cancelled")
             cleanup = process.get("cleanup", {})
+            if report.get("project", {}).get("target") == MAC_TARGET and not posix_receipt_clean(process):
+                raise ValueError("macOS worker process group cleanup could not be verified")
             if os.name == "nt" and not (cleanup.get("job_assigned") and cleanup.get("active_after") == 0
                                          and cleanup.get("parent_exit_confirmed") and cleanup.get("job_handle_closed")):
                 raise ValueError("worker cleanup could not be verified")

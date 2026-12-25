@@ -103,6 +103,14 @@ ANTI-REA unifies core logic virtualization across **11 native, managed, and dyna
 
 ## Quick start
 
+**Apple Silicon** — See the [macOS build, validation and DMG guide](docs/macos.md)
+and the [native sample](samples/multilang/native/README.md). Choose
+`project-macos.json` for native arm64 targets. The instructions below cover Windows.
+
+**Release assurance** — Use the [offline reporting guide](docs/assurance.md) to bind
+QA records to specific macOS and Windows builds, verify independent review signatures,
+and check whether the evidence supports a cross-platform claim.
+
 ### 1. Set up your agent
 
 No need to manually install prerequisites, run terminal commands, or edit config files. Just ask your agent (Claude Code, Cursor, Codex, Gemini CLI, etc.) and it will check and install any missing prerequisites (Rust 1.75+ `x86_64-pc-windows-msvc`, LLVM/Clang, MSVC Build Tools, Python 3.11+), build the Pure-Rust defense engine, and connect both the Defense MCP (`antirea.defense_mcp`) and Read-Only Semantic Ontology MCP (`antirea.ontology_mcp`) servers automatically:

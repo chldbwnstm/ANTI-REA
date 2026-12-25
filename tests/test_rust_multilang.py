@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,42 @@ class RustMultilangBridgeTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
+
+    def test_ensure_rust_cli_uses_cargo_output_even_with_stale_default_binary(self):
+        manifest = self.root / "rust/Cargo.toml"
+        manifest.parent.mkdir()
+        manifest.touch()
+        default = self.root / "rust/target/release" / rust_multilang.rust_cli_binary_name()
+        custom = self.root / "custom target/release" / default.name
+        for path in (default, custom):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        output = json.dumps({"reason": "compiler-artifact", "executable": str(custom)})
+        with patch("antirea.rust_multilang.subprocess.run",
+                   return_value=subprocess.CompletedProcess([], 0, output)) as run:
+            self.assertEqual(rust_multilang.ensure_rust_cli(self.root), custom)
+            self.assertIn("--message-format=json-render-diagnostics", run.call_args.args[0])
+
+    def test_clang_target_is_one_argument_while_rust_cli_uses_two(self):
+        stage = self.root
+        target = "aarch64-apple-darwin"
+        (stage / "module.after.ll").touch()
+        (stage / "protected.o").touch()
+        (stage / "diversification.json").write_text('{"dispatcher_symbol":"test"}')
+        report = {"engine": "test", "format_version": 20, "blob_count": 1,
+                  "staticlib_path": str(stage / "test.a"), "staticlib_sha256": "abcd"}
+        (stage / "rust-multilang-report.json").write_text(json.dumps(report))
+        with patch.object(rust_multilang, "ensure_rust_cli", return_value=stage / "antirea-cli"), \
+                patch.object(rust_multilang, "_is_windows_os", return_value=False), \
+                patch("antirea.rust_multilang.subprocess.run",
+                      return_value=subprocess.CompletedProcess([], 0)) as run:
+            (stage / rust_multilang.shared_library_filename()).touch()
+            rust_multilang.compile_and_link_rust_multilang(stage, workspace_root=stage, target_triple=target)
+        cli, link = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(cli[-2:], ["--target", target])
+        self.assertIn("--target=" + target, link)
+        self.assertNotIn("--target", link)
 
     def test_resolve_native_stage_dir_supports_direct_and_lowered_layouts(self):
         direct = self.root / "direct"

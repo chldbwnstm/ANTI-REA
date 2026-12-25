@@ -52,7 +52,7 @@ import stat
 import struct
 import sys
 
-from .process import run_logged
+from .process import run_logged, worker_cleanup_verified
 from . import javascript_frontend as jf
 
 _no_links = jf._no_links
@@ -1047,14 +1047,9 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root, ex
                     result["status"] = reference["status"]
                 raise MixedValidateError("independent TypeScript reference did not complete: " + str(reference.get("error", reference.get("status"))))
             reference_process = reference.get("process", {})
-            reference_cleanup = reference_process.get("cleanup", {})
             if (reference_process.get("returncode") != 0 or reference_process.get("cancelled") is not False
                     or reference_process.get("timed_out") is not False
-                    or (os.name == "nt" and not (reference_cleanup.get("job_assigned") is True
-                        and reference_cleanup.get("parent_exit_confirmed") is True
-                        and reference_cleanup.get("job_handle_closed") is True
-                        and reference_cleanup.get("active_after") == 0
-                        and reference_cleanup.get("status") == "assigned_job_empty"))):
+                    or not worker_cleanup_verified(reference_process)):
                 raise MixedValidateError("independent TypeScript compiler process cleanup or outcome is unverified")
             independent = reference.get("reference", {})
             independent_path = _owned(independent.get("path", ""), root)
@@ -1141,9 +1136,7 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root, ex
                     result["status"] = "timed_out"
                 raise MixedValidateError(arm + " mixed application worker failed, timed out or was cancelled"
                                          + (": " + str(runner_error)[:512] if runner_error else ""))
-            cleanup = process.get("cleanup", {})
-            if os.name == "nt" and not (cleanup.get("job_assigned") and cleanup.get("active_after") == 0
-                                        and cleanup.get("parent_exit_confirmed") and cleanup.get("job_handle_closed")):
+            if not worker_cleanup_verified(process):
                 raise MixedValidateError("worker process-tree cleanup could not be verified")
             # Re-hash every pinned input after this child, and re-compare the whole
             # overlaid staged tree: a changed/missing/injected sibling fails closed.

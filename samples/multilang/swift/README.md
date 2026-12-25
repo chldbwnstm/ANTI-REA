@@ -1,5 +1,19 @@
 # Swift scalar source fixture
 
+## Apple Silicon
+
+`project-macos.json` builds the single `@_cdecl` function in `leaf.swift`.
+Use the [native sample instructions](../native/README.md) with
+`samples/multilang/swift/project-macos.json` and
+`samples/multilang/swift/contract-macos.json`. The route requires a Swift
+compiler with language mode 6 and a self-contained integer arithmetic export.
+The compiler-generated public interface determines the parameter names,
+signedness and widths. The reference library comes from a separate Swift
+compilation. Each validation compares it with the baseline and protected
+libraries. Helpers, objects and application startup are outside this sample.
+
+## Windows
+
 This is owned, non-security arithmetic source for the experimental Windows Swift
 source route. Both exported roots and their real Swift helper implementations
 must be inside the protected LLVM graph. A protected C wrapper around an
@@ -20,6 +34,5 @@ the normalized baseline and protected DLL, including boundary inputs and two
 behavior repetitions. Compilation itself does not run any target code.
 
 The original source, interfaces, original/reference DLL, LLVM IR and cases are
-private build evidence. This is not whole-Swift, macOS, GUI, runtime-object or
-attack-resistance support. Toolchain availability and actual validation status
-must be read from the run's report rather than inferred from this fixture.
+private build evidence. Compatibility is limited to the selected scalar exports.
+Read the run's report for toolchain availability and validation results.

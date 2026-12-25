@@ -170,7 +170,9 @@ class DefenseBridge:
                 from .projects import ProjectService
                 self.project_service = ProjectService(self.service.root)
             if name == "protection_source_plan":
-                return self.project_service.plan(arguments["project_path"], seed=arguments.get("seed", 1729))
+                if "seed" not in arguments:
+                    return self.project_service.plan(arguments["project_path"])
+                return self.project_service.plan(arguments["project_path"], seed=arguments["seed"])
             if name == "protection_source_build":
                 return self.project_service.build(arguments["plan_id"], arguments["fingerprint"])
             if name == "protection_source_validate":
@@ -331,7 +333,7 @@ def main(argv=None):
     languages.add_argument("--language", choices=LANGUAGE_IDS)
     source_plan = sub.add_parser("source-plan")
     source_plan.add_argument("--project", dest="project_path", required=True)
-    source_plan.add_argument("--seed", type=int, default=1729)
+    source_plan.add_argument("--seed", type=int)
     source_build = sub.add_parser("source-build")
     source_build.add_argument("--plan-id", required=True)
     source_build.add_argument("--fingerprint", required=True)

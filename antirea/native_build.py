@@ -1,4 +1,4 @@
-"""Reviewed source projects -> Windows native DLLs with per-function VM evidence.
+"""Reviewed source projects -> Windows DLLs or Apple Silicon dylibs.
 
 Only trusted local source is accepted. This is a compiler driver, not a source
 sandbox or a whole-language compatibility claim. It never runs built libraries,
@@ -16,13 +16,17 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
+import sys
 import time
 
 from antirea import cpp_symbols, diversify, hardening, native_objects, scope
-from antirea.process import run_logged
+from antirea.process import posix_receipt_clean, run_logged
 
 
 TARGET = "x86_64-pc-windows-msvc"
+MAC_TARGET = "aarch64-apple-darwin"
+# The Rust CLI rejects the Windows default's eight-byte pattern in Mach-O staticlibs.
+MAC_DEFAULT_SEED = 20261031
 LANGUAGES = {"c", "cpp", "rust", "swift"}
 FIELDS = {"schema_version", "name", "language", "sources", "functions",
           "include_dirs", "defines", "target", "artifact", "scope_policy", "compile_commands"}
@@ -172,15 +176,32 @@ def inspect_project(project_path: Path, *, workspace_root: Path | None = None) -
     if not isinstance(target, str) or not isinstance(artifact, str):
         raise NativeBuildError("target and artifact must be strings")
     blockers = []
-    if target != TARGET:
+    mac = target == MAC_TARGET
+    if mac:
+        if sys.platform != "darwin" or os.uname().machine != "arm64":
+            blockers.append("macos_native_requires_apple_silicon_host")
+        if len(sources) != 1 or policy_path:
+            blockers.append("macos_native_requires_one_explicit_translation_unit")
+    elif target != TARGET:
         blockers.append("unsupported_target:" + str(target))
     if artifact != "shared_library":
         blockers.append("unsupported_artifact:" + str(artifact))
-    if language == "swift":
+    if language == "swift" and mac:
+        if len(functions) != 1 or sources[0].stat().st_size > 512 * 1024:
+            blockers.append("macos_swift_requires_one_small_cdecl_leaf")
+    elif language == "swift":
         blockers.append("swift_frontend_and_runtime_linking_not_implemented")
     if language == "rust" and len(sources) != 1:
         blockers.append("rust_route_requires_one_crate_root_without_cargo_hooks")
+    limits = list(LIMITATIONS)
+    if mac:
+        limits[1:3] = ["Apple Silicon dylibs only. One C, C++ or Rust translation unit, no build hooks.",
+                       "All defined functions must be selected C ABI integer exports supported by the Rust engine."]
+        if language == "swift":
+            limits[1:3] = ["Apple Silicon dylib with one Swift @_cdecl integer leaf only.",
+                           "Compiler-generated Swift companion and reflection metadata stay outside the C export."]
     return {"schema_version": 1, "project_path": str(path), "project_root": str(root),
+            **({"backend": "macos_native"} if mac else {}),
             "name": name, "language": language, "sources": list(map(str, sources)),
             "source_files": list(map(str, sources)), "functions": functions,
             "exported_functions": list(functions),
@@ -191,8 +212,8 @@ def inspect_project(project_path: Path, *, workspace_root: Path | None = None) -
             "include_dirs": list(map(str, includes)), "defines": defines,
             "target": target, "artifact": artifact,
             "route_status": "unsupported" if blockers else "available", "blockers": blockers,
-            "experimental": language == "rust",
-            "input_hashes": _snapshot([root], [path]), "limitations": list(LIMITATIONS)}
+            "experimental": mac or language == "rust",
+            "input_hashes": _snapshot([root], [path]), "limitations": limits}
 
 
 def _content_digest(value):
@@ -375,7 +396,7 @@ def _reject_assembly_before_original_codegen(source, llvm_library):
 
 
 def _direct_reference_commands(language, source, compiler, object_path, signature_path, *,
-                               include_dirs, defines):
+                               include_dirs, defines, target=TARGET, optimization=1):
     """Normal direct recipe for the independent original reference; never the
     scope-analysis O0/opt-level-0 downgrade used by the protection path.
 
@@ -387,17 +408,17 @@ def _direct_reference_commands(language, source, compiler, object_path, signatur
     source, object_path, signature_path = Path(source), Path(object_path), Path(signature_path)
     if language == "rust":
         base = [str(compiler), "--crate-name", "antirea_native_module", "--crate-type=lib", "--edition=2021"]
-        tail = ["-Copt-level=1", "-Cpanic=abort", "-Ccodegen-units=1", "--target", TARGET, str(source)]
+        tail = [f"-Copt-level={optimization}", "-Cpanic=abort", "-Ccodegen-units=1", "--target", target, str(source)]
         return ([*base, "--emit=obj", *tail, "-o", str(object_path)],
                 [*base, "--emit=llvm-ir", *tail, "-o", str(signature_path)])
     is_c = source.suffix.lower() == ".c"
-    flags = ["-std=c11" if is_c else "-std=c++17", "-O1", "-fno-inline", "-fno-exceptions"]
+    flags = ["-std=c11" if is_c else "-std=c++17", f"-O{optimization}", "-fno-inline", "-fno-exceptions"]
     if not is_c:
         flags.append("-fno-rtti")
     for include in include_dirs:
         flags.extend(["-I", include])
     flags.extend(f"-D{key}={value}" for key, value in sorted(defines.items()))
-    head = [str(compiler), *flags, "-target", TARGET]
+    head = [str(compiler), *flags, "-target", target]
     return ([*head, "-c", str(source), "-o", str(object_path)],
             [*head, "-S", "-emit-llvm", str(source), "-o", str(signature_path)])
 
@@ -514,6 +535,8 @@ def _inspect_compilation_database(path, project, *, workspace_root):
     from . import compile_database
     if project["language"] not in {"c", "cpp"}:
         raise NativeBuildError("compile_commands applies only to the C/C++ route")
+    if project.get("target") == MAC_TARGET:
+        raise NativeBuildError("macOS compile_commands is unsupported. Use one explicit source file.")
     if any(key in project for key in ("sources", "include_dirs", "defines")):
         raise NativeBuildError("compile_commands cannot be combined with global sources/include_dirs/defines")
     if workspace_root is None:
@@ -1108,9 +1131,41 @@ def _toolchain(workspace: Path) -> tuple[dict, dict]:
     return config, hashes
 
 
-def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int = 1729) -> dict:
-    return _build_project(inspect_project(project_path, workspace_root=workspace_root),
-                          output_dir, workspace_root=workspace_root, seed=seed)
+def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int | None = None) -> dict:
+    project = inspect_project(project_path, workspace_root=workspace_root)
+    if seed is None:
+        seed = MAC_DEFAULT_SEED if project.get("backend") == "macos_native" else 1729
+    return _build_project(project, output_dir, workspace_root=workspace_root, seed=seed)
+
+
+def generated_c_attribute(target, internal):
+    """Keep Windows helpers visible to scope analysis. Apple builds require a closed export set."""
+    if target == MAC_TARGET:
+        return "static inline __attribute__((always_inline))" if internal else "__attribute__((noinline))"
+    return "__declspec(noinline)"
+
+
+def write_generated_project(directory, inspection, symbols):
+    """Describe the exact C graph emitted by the Go and JVM frontends."""
+    functions = inspection["functions"]
+    manifest = {"schema_version": 1, "name": inspection["name"], "language": "c",
+                "sources": ["core.c"], "functions": functions}
+    if inspection["target"] == MAC_TARGET:
+        manifest["target"] = MAC_TARGET
+    else:
+        _write(directory / "scope.json", {"schema_version": 1, "core_roots": functions,
+               "sensitive_functions": list(symbols.values()), "public_presentation": {}, "max_functions": 64})
+        manifest["scope_policy"] = "scope.json"
+    _write(directory / "project.json", manifest)
+
+
+def build_generated_project(inspection: dict, output_dir: Path, *, workspace_root: Path, seed: int) -> dict:
+    """Internal macOS frontend handoff. Neither path is supplied by an application manifest."""
+    from antirea.native_macos import inspect_generated
+    output = _no_links(Path(output_dir))
+    project = inspect_generated(inspection, output, workspace_root)
+    return _build_project(project, output / "native", workspace_root=workspace_root, seed=seed,
+                          generated=True)
 
 
 def build_llvm_project(ir_path: Path, output_dir: Path, *, workspace_root: Path,
@@ -1162,7 +1217,8 @@ def build_llvm_project(ir_path: Path, output_dir: Path, *, workspace_root: Path,
     return _build_project(project, output_dir, workspace_root=workspace, seed=seed)
 
 
-def _run_build_command(program, args, *, output, records, stop, environment, timeout=600, cwd=None):
+def _run_build_command(program, args, *, output, records, stop, environment, timeout=600, cwd=None,
+                       posix=False):
     """One internal execution journal for source, object and caller-owned link steps.
 
     Not a public command API: only authored backend recipes invoke this helper.
@@ -1179,20 +1235,24 @@ def _run_build_command(program, args, *, output, records, stop, environment, tim
     if result.get("returncode") != 0 or result.get("timed_out") or result.get("error"):
         raise NativeBuildError(f"Build command failed; inspect {result['stderr']}")
     cleanup = result.get("cleanup", {})
-    if not cleanup.get("parent_exit_confirmed") or cleanup.get("status") != "assigned_job_empty" or cleanup.get("job_handle_closed") is not True:
+    if posix:
+        if os.name != "posix" or not posix_receipt_clean(result):
+            raise NativeBuildError("Compiler process group cleanup could not be verified")
+    elif not cleanup.get("parent_exit_confirmed") or cleanup.get("status") != "assigned_job_empty" or cleanup.get("job_handle_closed") is not True:
         raise NativeBuildError("Compiler process cleanup could not be verified")
     return Path(result["stdout"]).read_text(encoding="utf-8", errors="replace")[:65536]
 
 
-def _build_project(project: dict, output_dir: Path, *, workspace_root: Path, seed: int) -> dict:
-    """Build baseline and protected DLLs; never load or evaluate either library.
+def _build_project(project: dict, output_dir: Path, *, workspace_root: Path, seed: int, generated=False) -> dict:
+    """Build baseline and protected libraries without loading or evaluating them.
 
     Preflight errors raise NativeBuildError. After output creation, failures are
     retained in report.json and returned as failed/cancelled, never as success.
     """
     if project["blockers"]:
         raise NativeBuildError("; ".join(project["blockers"]))
-    if os.name != "nt":
+    mac = project.get("backend") == "macos_native" and project["target"] == MAC_TARGET
+    if not mac and os.name != "nt":
         raise NativeBuildError("Native source build currently requires a Windows host")
     if type(seed) is not int or not 1 <= seed <= 2147483647:
         raise NativeBuildError("seed must be an integer in 1..2147483647")
@@ -1204,6 +1264,9 @@ def _build_project(project: dict, output_dir: Path, *, workspace_root: Path, see
         raise NativeBuildError("Output must be fresh and outside the source project")
     if "rea-analysis-reports" in {p.lower() for p in workspace.parts}:
         raise NativeBuildError("Incoming report roots cannot be build workspaces")
+    if mac:
+        from antirea.native_macos import build
+        return build(project, workspace, output, seed, generated=generated)
     toolchain, tool_hashes = _toolchain(workspace)
     database = project.get("compilation_database")
     selection_environment = os.environ.copy()
@@ -1661,7 +1724,7 @@ def main(argv=None) -> int:
     build.add_argument("--project", type=Path, required=True)
     build.add_argument("--output-dir", type=Path, required=True)
     build.add_argument("--workspace", type=Path, default=Path.cwd())
-    build.add_argument("--seed", type=int, default=1729)
+    build.add_argument("--seed", type=int)
     build.add_argument("--rust-engine", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1669,12 +1732,13 @@ def main(argv=None) -> int:
             result = inspect_project(args.project, workspace_root=args.workspace)
         else:
             result = build_project(args.project, args.output_dir, workspace_root=args.workspace, seed=args.seed)
-            if args.rust_engine and result.get("status") == "artifact_created_unvalidated":
+            if (args.rust_engine and result.get("status") == "artifact_created_unvalidated"
+                    and result.get("backend") != "macos_native"):
                 from antirea.rust_multilang import compile_and_link_rust_multilang
                 result["rust_engine"] = compile_and_link_rust_multilang(
-                    args.output_dir, workspace_root=args.workspace, seed=args.seed
+                    args.output_dir, workspace_root=args.workspace, seed=result["seed"]
                 )
-    except (NativeBuildError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         result = {"status": "rejected", "error": str(exc)}
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result.get("route_status") == "available" or result.get("status") == "artifact_created_unvalidated" else 2

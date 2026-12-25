@@ -240,8 +240,12 @@ def _normal_unit(entry, workspace, roots, tools, trusted_roots=()):
 
     while i < len(args):
         arg = args[i]
-        # Match the actual source before interpreting leading '/' as a CL flag.
-        candidate = _path(arg, directory, exists=False) if not arg.startswith(("-", "/")) or Path(arg).is_absolute() else None
+        # On POSIX, /std:c11 and /Zc:... look absolute. Only a path naming
+        # this source can be its operand. Option paths are checked separately.
+        operand = Path(arg.replace("\\", "/"))
+        candidate = (_path(arg, directory, exists=False)
+                     if not arg.startswith(("-", "/")) or (operand.is_absolute() and
+                                                           operand.name.casefold() == source.name.casefold()) else None)
         if candidate == source:
             if source_seen:
                 raise CompilationDatabaseError("Duplicate source operand")

@@ -22,7 +22,7 @@ import struct
 import sys
 
 from . import native_build
-from .process import run_logged
+from .process import run_logged, worker_cleanup_verified
 
 
 class DotnetFrontendError(ValueError):
@@ -38,8 +38,8 @@ LIMITATIONS = [
     "No calls, fields, objects, arrays, generics, exception handlers, checked overflow, division or remainder.",
     "Unchecked integer wrap, masked shifts and integer control flow only; unsupported IL is rejected.",
     "The selected algorithm is lowered from compiler-emitted IL, not manually translated from a fixture.",
-    "Original assembly and generated C/IR are private build evidence, never part of the protected DLL.",
-    "Only the native protected DLL is a candidate distributable; no managed assembly rewriting or automatic call-site replacement.",
+    "Original assembly and generated C/IR are private build evidence, never part of the protected library.",
+    "Only the native protected library is a candidate distributable; no managed assembly rewriting or automatic call-site replacement.",
     "Functional samples are separate from build coverage, performance acceptance and attack resistance.",
 ]
 
@@ -57,6 +57,21 @@ def _write(path, value):
 def _versions(directory):
     return sorted((p for p in directory.iterdir() if p.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", p.name)),
                   key=lambda p: tuple(map(int, p.name.split(".")))) if directory.is_dir() else []
+
+
+def _runtime_files(runtime):
+    files = sorted(runtime.glob("*.dll"))
+    if sys.platform == "darwin":
+        files.extend(sorted(runtime.glob("*.dylib")))
+        files.extend(sorted((runtime.parents[2] / "host/fxr").glob("*/libhostfxr.dylib")))
+    return files
+
+
+def _child_env(output):
+    env = os.environ.copy() if os.name == "nt" else {
+        "HOME": str(output), "TMPDIR": str(output), "PATH": "/usr/bin:/bin"}
+    env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
+    return env
 
 
 def _compiler():
@@ -78,7 +93,7 @@ def _compiler():
     csc = sdk / "Roslyn/bincore/csc.dll"
     helpers = Path(__file__).resolve().parents[1] / "tools/dotnet_frontend"
     inputs = [dotnet, *sorted(csc.parent.glob("*.dll")), *sorted(csc.parent.glob("*.json")),
-              *sorted(ref.glob("*.dll")), *sorted(runtimes[-1].glob("*.dll")),
+              *sorted(ref.glob("*.dll")), *_runtime_files(runtimes[-1]),
               helpers / "Inspect.cs", helpers / "Runner.cs", Path(__file__).resolve()]
     if not csc.is_file() or not ref.is_dir():
         raise DotnetFrontendError("Installed compiler/reference pack is incomplete")
@@ -93,11 +108,16 @@ def inspect_project(project_path: Path) -> dict:
     if "rea-analysis-reports" in {p.casefold() for p in path.parts}:
         raise DotnetFrontendError("Incoming reports cannot be source projects")
     data = native_build._read_json(path)
-    allowed = {"schema_version", "name", "language", "sources", "methods"}
+    allowed = {"schema_version", "name", "language", "sources", "methods", "target"}
     if set(data) - allowed:
         raise DotnetFrontendError("Unknown C# project fields: " + ", ".join(sorted(set(data) - allowed)))
     if type(data.get("schema_version")) is not int or data["schema_version"] != 1 or data.get("language") != "csharp":
         raise DotnetFrontendError("Expected schema_version 1 and language csharp")
+    target = data.get("target", native_build.TARGET)
+    if target not in (native_build.TARGET, native_build.MAC_TARGET):
+        raise DotnetFrontendError("Unsupported C# native target")
+    if target == native_build.MAC_TARGET and (sys.platform != "darwin" or os.uname().machine != "arm64"):
+        raise DotnetFrontendError("The macOS C# target requires an Apple Silicon host")
     if not isinstance(data.get("name"), str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", data["name"]):
         raise DotnetFrontendError("Invalid project name")
     if not isinstance(data.get("sources"), list) or not 1 <= len(data["sources"]) <= 32:
@@ -131,7 +151,7 @@ def inspect_project(project_path: Path) -> dict:
             "input_hashes": native_build._snapshot([path.parent], [path]),
             "compiler_inputs": compiler["input_hashes"], "compiler": compiler,
             "route_status": "available", "blockers": [], "experimental": True,
-            "target": native_build.TARGET, "artifact": "shared_library", "limitations": list(LIMITATIONS)}
+            "target": target, "artifact": "shared_library", "limitations": list(LIMITATIONS)}
 
 
 def decode_il(encoded, opcodes):
@@ -417,15 +437,12 @@ def lower_project(project_path: Path, output_dir: Path, *, workspace_root: Path)
               "commands": [], "target_executed": False, "limitations": list(LIMITATIONS)}
 
     def run(argv, timeout=120):
-        env = os.environ.copy()
-        env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
         process = run_logged(list(map(str, argv)), output, output / "logs" / f"{len(report['commands'])+1:03d}",
-                             timeout=timeout, cancel_file=stop, env=env)
+                             timeout=timeout, cancel_file=stop, env=_child_env(output))
         report["commands"].append(process)
-        clean = process.get("cleanup", {})
         if process.get("returncode") != 0 or process.get("timed_out") or process.get("cancelled"):
             raise DotnetFrontendError("Compiler/metadata helper failed: " + process["stderr"])
-        if os.name == "nt" and (clean.get("status") != "assigned_job_empty" or not clean.get("job_handle_closed")):
+        if not worker_cleanup_verified(process):
             raise DotnetFrontendError("Compiler/helper cleanup is not verified")
         return Path(process["stdout"]).read_text(encoding="utf-8-sig")
 
@@ -458,8 +475,11 @@ def lower_project(project_path: Path, output_dir: Path, *, workspace_root: Path)
             functions.append({"name": selector["export"], "return_type": TYPES[method["return_type"]][2],
                               "parameters": [{"name": f"a{i}", "type": TYPES[kind][2]} for i, kind in enumerate(method["parameters"])]})
         _write(generated / "core.c", "#include <stdint.h>\n\n/* Generated from inspected CIL; private build evidence. */\n\n" + "\n".join(bodies))
-        _write(generated / "project.json", {"schema_version": 1, "name": inspection["name"], "language": "c",
-                                             "sources": ["core.c"], "functions": inspection["functions"]})
+        project = {"schema_version": 1, "name": inspection["name"], "language": "c",
+                   "sources": ["core.c"], "functions": inspection["functions"]}
+        if inspection["target"] == native_build.MAC_TARGET:
+            project["target"] = native_build.MAC_TARGET
+        _write(generated / "project.json", project)
         contract = {"schema_version": 1, "library_name": inspection["name"].replace("-", "_"), "functions": functions}
         _write(output / "contract.json", contract)
         report.update(status="lowered_unvalidated", original_assembly=str(original), original_sha256=_hash(original),
@@ -479,7 +499,7 @@ def lower_project(project_path: Path, output_dir: Path, *, workspace_root: Path)
     return report
 
 
-def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int = 1729) -> dict:
+def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int | None = None) -> dict:
     output = native_build._no_links(Path(output_dir))
     root = native_build._no_links(Path(workspace_root))
     source = native_build._no_links(Path(project_path))
@@ -497,14 +517,20 @@ def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path,
                       project=frontend["project"], source_hashes=frontend["source_hashes"])
         if frontend["status"] != "lowered_unvalidated":
             raise DotnetFrontendError(frontend.get("error", "IL lowering did not complete"))
-        native = native_build.build_project(Path(frontend["native_project"]), output / "native", workspace_root=root, seed=seed)
+        if frontend["project"]["target"] == native_build.MAC_TARGET:
+            native = native_build.build_generated_project(
+                frontend["project"], output, workspace_root=root,
+                seed=native_build.MAC_DEFAULT_SEED if seed is None else seed)
+        else:
+            native = native_build.build_project(Path(frontend["native_project"]), output / "native",
+                                                workspace_root=root, seed=1729 if seed is None else seed)
         report.update(status=native["status"], native_report=str(output / "native/report.json"),
                       native_report_sha256=_hash(output / "native/report.json"),
                       artifacts=native.get("artifacts"),
                       coverage={**(native.get("coverage") or {}), "exported_functions": frontend["project"]["functions"]},
                       exported_functions=frontend["project"]["functions"], contract_path=frontend["contract_path"],
                       signature_ir={"path": str(output / "native/module.before.ll"),
-                                    "sha256": native["artifact_hashes"].get("module.before.ll")})
+                                    "sha256": native.get("artifact_hashes", {}).get("module.before.ll")})
         if native.get("error"):
             report["error"] = native["error"]
     except Exception as exc:
@@ -607,10 +633,10 @@ def verify_build(report_path: Path, output_dir: Path, *, workspace_root: Path,
     if _hash(dotnet) != frontend["compiler_inputs"].get(str(dotnet)):
         raise DotnetFrontendError("Original CLR host differs from build provenance")
     runtime_dir = dotnet.parent / "shared/Microsoft.NETCore.App" / frontend["project"]["compiler"]["runtime_version"]
-    runtime_inputs = {str(p): _hash(native_build._no_links(p)) for p in sorted(runtime_dir.glob("*.dll"))}
-    for file, digest in runtime_inputs.items():
-        if file in frontend["compiler_inputs"] and frontend["compiler_inputs"][file] != digest:
-            raise DotnetFrontendError("Original CLR runtime differs from build provenance")
+    runtime_inputs = {str(p): _hash(native_build._no_links(p)) for p in _runtime_files(runtime_dir)}
+    if runtime_inputs != {p: digest for p, digest in frontend["compiler_inputs"].items()
+                          if Path(p).parent == runtime_dir or Path(p).name == "libhostfxr.dylib"}:
+        raise DotnetFrontendError("Original CLR runtime differs from build provenance")
     watched.update(runtime_inputs)
     watched[str(dotnet)] = _hash(dotnet)
     output.mkdir(parents=True)
@@ -624,12 +650,11 @@ def verify_build(report_path: Path, output_dir: Path, *, workspace_root: Path,
 
     def run(argv, label, stdin=None):
         process = run_logged(list(map(str, argv)), output, output / "logs" / label, timeout=timeout_seconds,
-                             stdin=stdin, cancel_file=stop)
+                             stdin=stdin, cancel_file=stop, env=_child_env(output))
         report["commands"].append(process)
-        cleanup = process.get("cleanup", {})
         if process.get("returncode") != 0 or process.get("timed_out") or process.get("cancelled"):
             raise DotnetFrontendError("Reference process failed: " + process["stderr"])
-        if os.name == "nt" and (cleanup.get("status") != "assigned_job_empty" or not cleanup.get("job_handle_closed")):
+        if not worker_cleanup_verified(process):
             raise DotnetFrontendError("Reference process cleanup unverified")
         return Path(process["stdout"]).read_text(encoding="utf-8-sig")
 

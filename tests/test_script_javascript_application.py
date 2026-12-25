@@ -3,7 +3,7 @@
 Every test here is CHILD-FREE: the mixed-JavaScript raw-copy route and all
 validation/refusal paths need no child at all, and the pure-JS / pure-TS transpile
 route is exercised by patching ``antirea.process.run_logged`` with a deterministic
-synthetic transpile-reference reply + Windows-Job receipt. The REAL adapter logic
+synthetic transpile-reference reply + platform cleanup receipt. The REAL adapter logic
 (pin/STOP/deadline checks, request binding, export enforcement, specifier
 rejection, staging and inventory) runs; no real Node/TypeScript, no subprocess and
 no application/compiler execution occur in this unit suite. The actual
@@ -14,6 +14,7 @@ staging assertions are not functional/performance/attack-resistance evidence.
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -37,7 +38,7 @@ def sha_file(path) -> str:
 # Deterministic synthetic transpile-reference child (replaces process.run_logged).
 # It parses the stdin request, emits a byte-stable CommonJS rendering per file with
 # the exported names / require specifiers scanned from the source, and writes the
-# three run_logged evidence files plus a clean Windows-Job receipt it also returns.
+# three run_logged evidence files plus a clean platform cleanup receipt it also returns.
 # --------------------------------------------------------------------------- #
 _EXPORT_RE = re.compile(r"export\s+function\s+([A-Za-z_$][\w$]*)")
 _SPEC_RE = re.compile(r"""(?:\brequire\(|\bfrom)\s*['"]([^'"]+)['"]""")
@@ -76,6 +77,9 @@ def fake_run_logged(argv, directory, log_prefix, timeout=600, env=None, stdin=No
               "cleanup": {"method": "windows_job", "job_assigned": True, "parent_pid": 4242,
                           "parent_exit_confirmed": True, "active_after": 0,
                           "status": "assigned_job_empty", "job_handle_closed": True}}
+    if os.name == "posix":
+        result["cleanup"] = {"method": "posix_process_group", "parent_pid": 4242,
+                             "parent_exit_confirmed": True, "status": "group_absent"}
     log_prefix.with_suffix(".process.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 

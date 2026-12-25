@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "cpp-native-core",
+  "language": "cpp",
+  "target": "aarch64-apple-darwin",
+  "sources": ["core.cpp"],
+  "functions": ["native_transform"]
+}

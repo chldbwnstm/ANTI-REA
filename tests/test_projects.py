@@ -360,7 +360,10 @@ class LanguageCatalogTests(unittest.TestCase):
             self.assertEqual(protection["status"], "experimental")
             self.assertEqual(protection["route"], route)
             self.assertFalse(protection["whole_language_verified"])
-        self.assertEqual(result["macos_validation"], "not_performed")
+        self.assertEqual(result["macos_validation"], "apple_silicon_samples_only")
+        self.assertIn("aarch64-apple-darwin", result["native_builder_targets"])
+        self.assertEqual(result["macos_scope"]["qualification"], "per_project_required")
+        self.assertFalse(result["macos_scope"]["notarized"])
 
     def test_unknown_language_rejected(self):
         with self.assertRaises(ValueError):
@@ -368,7 +371,7 @@ class LanguageCatalogTests(unittest.TestCase):
 
     def test_mcp_routes_source_tools_without_commercial_provider(self):
         class SourceService:
-            def plan(self, path, *, seed):
+            def plan(self, path, *, seed=1729):
                 return {"kind": "plan", "path": path, "seed": seed}
             def build(self, plan_id, fingerprint):
                 return {"kind": "build", "plan_id": plan_id}

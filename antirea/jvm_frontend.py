@@ -18,7 +18,7 @@ import sys
 
 from . import native_build
 from .dotnet_frontend import _write, _hash, _mask, _comparison, reference_cases
-from .process import run_logged
+from .process import posix_receipt_clean, run_logged
 
 
 class JvmFrontendError(ValueError):
@@ -31,9 +31,9 @@ LIMITATIONS = [
     "Experimental Java/Kotlin public static int/long roots and acyclic owned static helper closure only.",
     "No objects, arrays, fields, inheritance, interfaces, synchronization, exceptions, division/remainder, floating point or dynamic calls.",
     "All compiled classes must have no fields or class initializers and extend only java.lang.Object.",
-    "No class/JAR rewriting or automatic caller replacement; only the protected native DLL is a deployment candidate.",
+    "No class/JAR rewriting or automatic caller replacement; only the protected native library is a deployment candidate.",
     "Original classes, generated C and LLVM IR are private build evidence, not deployment files.",
-    "Windows x64 only; each language needs its own source/runtime evidence, not another language's fixtures.",
+    "Windows x64 or explicitly selected Apple Silicon macOS; each language needs its own source/runtime evidence, not another language's fixtures.",
     "Coverage and sampled equivalence do not establish performance acceptance or attack resistance.",
 ]
 SPEC = "https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-6.html"
@@ -55,6 +55,8 @@ def _compiler(language="java"):
     helper = Path(__file__).resolve().parents[1] / "tools/jvm_frontend/ReferenceRunner.java"
     inputs = [javac, java, jdk / "release", jdk / "lib/modules", helper, Path(__file__).resolve(),
               Path(__file__).with_name("dotnet_frontend.py"), *sorted((jdk / "bin").rglob("*.dll"))]
+    if sys.platform == "darwin":
+        inputs.extend(sorted((jdk / "lib").rglob("*.dylib")))
     if any(not p.is_file() for p in inputs):
         raise JvmFrontendError("Installed JDK or trusted reference helper is incomplete")
     compiler = {"javac": str(javac), "java": str(java), "jdk_root": str(jdk), "release": (jdk / "release").read_text(),
@@ -91,6 +93,12 @@ def inspect_project(project_path: Path) -> dict:
     if "rea-analysis-reports" in {p.casefold() for p in path.parts}:
         raise JvmFrontendError("Incoming reports cannot be source projects")
     data = native_build._read_json(path)
+    target = data.pop("target", native_build.TARGET)
+    if target not in (native_build.TARGET, native_build.MAC_TARGET):
+        raise JvmFrontendError("Unsupported native target")
+    mac = target == native_build.MAC_TARGET
+    if mac and (sys.platform != "darwin" or os.uname().machine != "arm64"):
+        raise JvmFrontendError("macOS builds require an Apple Silicon host")
     if set(data) != {"schema_version", "name", "language", "sources", "methods"}:
         raise JvmFrontendError("Expected exactly schema_version, name, language, sources and methods")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1 or data["language"] not in ("java", "kotlin"):
@@ -129,7 +137,7 @@ def inspect_project(project_path: Path) -> dict:
             "input_hashes": native_build._snapshot([path.parent], [path]), "compiler_inputs": compiler["input_hashes"],
             "compiler": compiler, "route_status": "unsupported" if compiler["blockers"] else "available",
             "blockers": compiler["blockers"], "experimental": True,
-            "target": native_build.TARGET, "artifact": "shared_library", "limitations": list(LIMITATIONS)}
+            "target": target, "artifact": "shared_library", "limitations": list(LIMITATIONS)}
 
 
 class Reader:
@@ -488,13 +496,13 @@ def analyze_method(method, code):
     return states
 
 
-def emit_method(method, code, export, symbols, *, internal=False):
+def emit_method(method, code, export, symbols, *, internal=False, target=native_build.TARGET):
     states = analyze_method(method, code)
     params, ret = descriptor(method["descriptor"])
     # Preserve the C calling convention for helper calls. Internal C linkage can
     # be rewritten to LLVM fastcc, which the pinned VM does not accept. The DLL
     # export list still contains only the reviewed public roots.
-    signature = "__declspec(noinline) " + TYPES[ret][1] + " " + export + "(" + (
+    signature = native_build.generated_c_attribute(target, internal) + " " + TYPES[ret][1] + " " + export + "(" + (
         ", ".join(TYPES[k][1] + f" p{i}" for i, k in enumerate(params)) or "void") + ")"
     lines = [signature + " {"]
     slot = 0
@@ -636,10 +644,26 @@ def _run(argv, output, report, stop, *, stdin=None, timeout=120):
         raise JvmFrontendError("Owned process failed: " + result["stderr"])
     if os.name == "nt" and (cleanup.get("status") != "assigned_job_empty" or not cleanup.get("job_handle_closed")):
         raise JvmFrontendError("Owned process cleanup unverified")
+    if os.name == "posix" and not posix_receipt_clean(result):
+        raise JvmFrontendError("Owned process group cleanup unverified")
     return Path(result["stdout"]).read_text(encoding="utf-8-sig")
 
 
-def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int = 1729) -> dict:
+def lower_classes(classes, inspection):
+    selected, symbols, roots = resolve_closure(classes, inspection["methods"])
+    prototypes, bodies, method_reports = [], [], []
+    for key, (method, code) in selected.items():
+        proto, body, evidence = emit_method(method, code, symbols[key], symbols, internal=key not in roots,
+                                            target=inspection["target"])
+        prototypes.append(proto)
+        bodies.append(body)
+        method_reports.append({"class": key[0], "name": key[1], "descriptor": key[2], "export": symbols[key],
+                               "is_root": key in roots, "lowering": evidence})
+    text = "#include <stdint.h>\n/* Generated from JVM bytecode; private evidence. */\n" + "\n".join(prototypes + bodies)
+    return text, method_reports, symbols
+
+
+def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path, seed: int | None = None) -> dict:
     root = native_build._no_links(Path(workspace_root))
     source = native_build._no_links(Path(project_path))
     output = native_build._no_links(Path(output_dir))
@@ -648,6 +672,9 @@ def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path,
     if output.exists() or not output.is_relative_to(root / ".runs") or output.is_relative_to(source.parent):
         raise JvmFrontendError("Output must be fresh inside workspace/.runs and outside the source project")
     inspection = inspect_project(source)
+    mac = inspection["target"] == native_build.MAC_TARGET
+    if seed is None:
+        seed = native_build.MAC_DEFAULT_SEED if mac else 1729
     if inspection["blockers"]:
         raise JvmFrontendError("; ".join(inspection["blockers"]))
     stop = root / ".runs/defense-loop/STOP"
@@ -679,19 +706,9 @@ def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path,
         if not classfiles or len(classfiles) > 128:
             raise JvmFrontendError("Compilation produced no classes or more than 128")
         classes = [parse_class(path.read_bytes()) for path in classfiles]
-        selected, symbols, roots = resolve_closure(classes, inspection["methods"])
-        prototypes, bodies, method_reports = [], [], []
-        for key, (method, code) in selected.items():
-            proto, body, evidence = emit_method(method, code, symbols[key], symbols, internal=key not in roots)
-            prototypes.append(proto)
-            bodies.append(body)
-            method_reports.append({"class": key[0], "name": key[1], "descriptor": key[2], "export": symbols[key],
-                                   "is_root": key in roots, "lowering": evidence})
-        _write(generated / "core.c", "#include <stdint.h>\n/* Generated from JVM bytecode; private evidence. */\n" + "\n".join(prototypes + bodies))
-        _write(generated / "scope.json", {"schema_version": 1, "core_roots": inspection["functions"],
-                "sensitive_functions": list(symbols.values()), "public_presentation": {}, "max_functions": 64})
-        _write(generated / "project.json", {"schema_version": 1, "name": inspection["name"], "language": "c",
-                "sources": ["core.c"], "functions": inspection["functions"], "scope_policy": "scope.json"})
+        text, method_reports, symbols = lower_classes(classes, inspection)
+        _write(generated / "core.c", text)
+        native_build.write_generated_project(generated, inspection, symbols)
         contract = {"schema_version": 1, "library_name": inspection["name"].replace("-", "_"), "calling_convention": "cdecl", "functions": []}
         for selector in inspection["methods"]:
             args, result = descriptor(selector["descriptor"])
@@ -703,7 +720,10 @@ def build_project(project_path: Path, output_dir: Path, *, workspace_root: Path,
                       original_classes={str(p): _hash(p) for p in classfiles}, reference_runner=str(helper_dir),
                       reference_runner_hashes={str(p): _hash(p) for p in helper_dir.rglob("*.class")},
                       frontend_artifact_hashes={str(p.relative_to(frontend)): _hash(p) for p in frontend.rglob("*") if p.is_file()})
-        native = native_build.build_project(generated / "project.json", output / "native", workspace_root=root, seed=seed)
+        if mac:
+            native = native_build.build_generated_project(inspection, output, workspace_root=root, seed=seed)
+        else:
+            native = native_build.build_project(generated / "project.json", output / "native", workspace_root=root, seed=seed)
         report.update(status=native["status"], native_report=str(output / "native/report.json"),
             native_report_sha256=_hash(output / "native/report.json"), artifacts=native.get("artifacts"),
             coverage={**(native.get("coverage") or {}), "exported_functions": inspection["functions"]},

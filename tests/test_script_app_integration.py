@@ -4,7 +4,7 @@ Workers author code and tests only; root executes these after source freeze with
 reviewed ``python -I -S -B -m unittest`` discovery runner (no pytest, no installs).
 The ``run_integration`` orchestration tests inject a staging DOUBLE for the (separately
 owned) language adapters and a synthetic ``process.run_logged`` that writes clean
-Windows-Job receipts, so the engine's validation/orchestration logic is exercised
+platform-specific receipts, so the engine's validation/orchestration logic is exercised
 WITHOUT launching any real interpreter, compiler or target. The pure ``validate_spec``
 / ``validate_contract`` checks need no doubles.
 """
@@ -47,7 +47,9 @@ def _clean_receipt(log_prefix: Path, returncode: int, stdout: str, stderr: str) 
             "cancelled": False, "seconds": 0.01, "stdout": str(out_log), "stderr": str(err_log),
             "cleanup": {"method": "windows_job", "job_assigned": True, "parent_pid": pid,
                         "parent_exit_confirmed": True, "active_after": 0,
-                        "status": "assigned_job_empty", "job_handle_closed": True}}
+                        "status": "assigned_job_empty", "job_handle_closed": True} if _NT else
+                       {"method": "posix_process_group", "parent_pid": pid,
+                        "parent_exit_confirmed": True, "status": "group_absent"}}
 
 
 def _spec(**over):
@@ -68,6 +70,17 @@ def _contract(cases=None):
 # validate_spec (pure)
 # --------------------------------------------------------------------------- #
 class ValidateSpecTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX child environment")
+    def test_node_env_is_private_and_excludes_ambient_settings(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, {"NODE_OPTIONS": "ignored", "APP_SECRET": "private"}):
+                env = mod._clean_env(root, "/tools/bin/node", "javascript")
+            self.assertEqual(env, {"HOME": str(root / "_home"), "TMPDIR": str(root / "_tmp"),
+                                   "PATH": "/tools/bin"})
+            self.assertTrue(Path(env["HOME"]).is_dir())
+            self.assertTrue(Path(env["TMPDIR"]).is_dir())
+
     def test_python_ok(self):
         out = mod.validate_spec(_spec())
         self.assertEqual(out["language"], "python")
@@ -175,7 +188,7 @@ class ValidateContractTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# run_integration orchestration (adapter + process doubles; Windows only).
+# run_integration orchestration (adapter + process doubles).
 # --------------------------------------------------------------------------- #
 _MAIN = b"import core\nimport sys\nprint(core.f(int(sys.argv[1])) if len(sys.argv)>1 else 'ok')\n"
 _CORE_SRC = b"def f(x):\n    return x + 1\n"
@@ -198,7 +211,6 @@ _CORE_CJS_PROT = b"// protected vm\nexports.f = (x) => x + 1;\n"
 _BASE_CJS_T = b"// baseline cjs\nexports.f = (x) => x + 1;\n"
 
 
-@unittest.skipUnless(_NT, "script integration requires Windows Job receipts")
 class RunIntegrationTests(unittest.TestCase):
     def setUp(self):
         box = TemporaryDirectory()

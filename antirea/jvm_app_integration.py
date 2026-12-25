@@ -22,11 +22,14 @@ Lane boundary (defender-only, engine lane):
     artifact, re-hashed from disk; this engine NEVER re-runs the IL->native
     protection, so ``fresh_protected_native_build`` is always False.
   * Only the freshly staged ordinary caller, the generated facade/runtime classes
-    and the JNI adapter DLL are compiled here, through the OUTER bounded
+    and the JNI adapter library are compiled here, through the OUTER bounded
     ``antirea.process.run_logged`` child harness.
 
 Native JNI compile environment (root-reviewed reuse, phase21):
-  * The trusted native toolchain is discovered via ``antirea.native_build._toolchain``
+  * On Apple Silicon, /usr/bin/xcrun selects the SDK, Clang and linker. Their
+    discovery runs under an explicit environment with private HOME and TMPDIR.
+    The selected tools and JDK include/darwin JNI definitions are hash-bound.
+  * On Windows, the native toolchain is discovered via ``antirea.native_build._toolchain``
     (the fixed trusted Visual Studio developer shell pinned in
     ``.tools/kagura-toolchain.json``), and the SDK search-path environment is
     captured FRESH through that developer shell, exporting ONLY the allowlisted
@@ -36,10 +39,10 @@ Native JNI compile environment (root-reviewed reuse, phase21):
     the ``cl.exe``/``link.exe`` identity are pinned, honestly scoped.
 
 Scope / non-claims (fail closed, never overclaim):
-  * Installed JDK/Kotlin/Kagura/MSVC toolchains + owned source only. No install,
+  * Installed JDK/Kotlin and platform-native toolchains + owned source only. No install,
     download, restore, publish or push. Received code is never executed.
   * Child processes are bounded, run under a minimal private allowlisted env and
-    are cleaned up. Windows Job cleanup is cleanup evidence, NOT an atomic security
+    are cleaned up. Windows Job or POSIX group cleanup does not establish a security
     sandbox; process ownership is not a security boundary.
   * Reflection / dynamic name construction cannot be proven absent and is OUTSIDE
     this contract; no general JVM API / metadata / reflection equivalence is
@@ -62,6 +65,10 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
+
+from .native_build import MAC_TARGET, TARGET
+from .process import posix_receipt_clean
 
 
 SCHEMA_VERSION = 1
@@ -80,7 +87,8 @@ RUNTIME_PACKAGE = "antirea.runtime"
 # INCLUDES the integration engine itself: a saved plan binds the actual engine bytes.
 TRUSTED_ENGINE_MODULES = (
     "antirea.jvm_app_integration", "antirea.jvm_facade", "antirea.jvm_frontend",
-    "antirea.bindings", "antirea.native_build", "antirea.process", "antirea.source_validate")
+    "antirea.bindings", "antirea.native_build", "antirea.process", "antirea.source_validate",
+    "antirea.native_validate", "antirea.native_macos")
 
 # The producer report this engine consumes must be a real successful jvm_frontend
 # native build (honest status string, not a validated/qualified claim).
@@ -407,18 +415,28 @@ def _discover_native_toolchain(workspace_root) -> dict:
             "tool_hashes": {k: v for k, v in hashes.items()}}
 
 
-def _jni_headers(jvm_compiler: dict) -> dict:
-    """Pin the consumed JDK JNI headers (jni.h + win32/jni_md.h), honestly scoped."""
+def _native_tools_for(workspace_root, pinned) -> dict:
+    if pinned["target"] != MAC_TARGET:
+        return _discover_native_toolchain(workspace_root)
+    # xcrun discovers the selected SDK, compiler and linker inside the logged
+    # preparation step. It is the only native tool invoked before discovery.
+    xcrun = "/usr/bin/xcrun"
+    return {"xcrun": xcrun, "tool_hashes": {xcrun: _hash_file(xcrun)}}
+
+
+def _jni_headers(jvm_compiler: dict, *, mac=False) -> dict:
+    """Pin the common header and the selected platform's JNI definitions."""
     jdk = Path(jvm_compiler["jdk_root"])
+    platform = "darwin" if mac else "win32"
     headers = {"jni.h": jdk / "include" / "jni.h",
-               "jni_md.h": jdk / "include" / "win32" / "jni_md.h"}
+               "jni_md.h": jdk / "include" / platform / "jni_md.h"}
     pinned = {}
     for label, path in headers.items():
         p = _no_links(path)
         if not p.is_file():
             raise JvmIntegrateError("required JDK JNI header missing: " + str(p))
         pinned[label] = {"path": str(p), "sha256": _hash_file(p)}
-    return {"include_dir": str(jdk / "include"), "win32_dir": str(jdk / "include" / "win32"), "headers": pinned}
+    return {"include_dir": str(jdk / "include"), platform + "_dir": str(jdk / "include" / platform), "headers": pinned}
 
 
 # --------------------------------------------------------------------------- #
@@ -468,6 +486,11 @@ def load_producer_report(report_path, *, workspace_root) -> dict:
         raise JvmIntegrateError("producer report has no project/method metadata")
     if project.get("language") != language:
         raise JvmIntegrateError("producer project language disagrees with the report")
+    target = project.get("target", TARGET)
+    if target not in (TARGET, MAC_TARGET):
+        raise JvmIntegrateError("unsupported JVM producer target")
+    if target == MAC_TARGET and (sys.platform != "darwin" or os.uname().machine != "arm64"):
+        raise JvmIntegrateError("macOS JVM integration requires Apple Silicon")
     methods = report.get("methods")
     if not isinstance(methods, list) or not methods:
         raise JvmIntegrateError("producer report has no lowered method metadata")
@@ -540,15 +563,25 @@ def load_producer_report(report_path, *, workspace_root) -> dict:
     coverage = report.get("coverage")
     if coverage != {**native_coverage, "exported_functions": exports}:
         raise JvmIntegrateError("producer JVM coverage is not the native coverage with the frontend export override")
-    # Native selected_functions + VM evidence must COVER the lowered method exports
-    # (roots AND owned helpers), not merely the ABI export names.
-    selected = native_coverage.get("selected_functions")
-    method_exports = {m["export"] for m in methods if isinstance(m, dict) and isinstance(m.get("export"), str)}
-    if not isinstance(selected, list) or not method_exports or not method_exports <= set(selected):
-        raise JvmIntegrateError("native selected_functions do not cover the lowered method exports (incl helpers)")
-    for vm_field in ("functions", "original_vm", "final_vm"):
-        if not native_coverage.get(vm_field):
-            raise JvmIntegrateError("producer native report lacks VM evidence field: " + vm_field)
+    if target == MAC_TARGET:
+        from .native_validate import _verify_boundary_transit
+        if native_report.get("backend") != "macos_native" or nrp != directory / "native/report.json":
+            raise JvmIntegrateError("macOS JVM producer requires its original macOS native report")
+        # Reuse the scalar validator's recipe, tool, export, library and runtime
+        # checks. The Apple producer inlines private helpers into their roots.
+        try:
+            _verify_boundary_transit(report, coverage, root, directory, nrp.parent / "module.before.ll", {})
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            raise JvmIntegrateError("macOS JVM native evidence mismatch: %s" % exc) from exc
+    else:
+        # Windows selects each method separately, including owned helpers.
+        selected = native_coverage.get("selected_functions")
+        method_exports = {m["export"] for m in methods if isinstance(m, dict) and isinstance(m.get("export"), str)}
+        if not isinstance(selected, list) or not method_exports or not method_exports <= set(selected):
+            raise JvmIntegrateError("native selected_functions do not cover the lowered method exports (incl helpers)")
+        for vm_field in ("functions", "original_vm", "final_vm"):
+            if not native_coverage.get(vm_field):
+                raise JvmIntegrateError("producer native report lacks VM evidence field: " + vm_field)
     native_report_pin = {"path": str(nrp), "sha256": nr_sha}
 
     # Original core classfiles the ordinary caller is compiled against. Each hash
@@ -571,13 +604,23 @@ def load_producer_report(report_path, *, workspace_root) -> dict:
             raise JvmIntegrateError("original core classfile hash mismatch: " + str(p))
         pinned_core[str(p)] = actual
 
+    if target == MAC_TARGET:
+        jvm_frontend, _, _, _, _ = _engine()
+        classes = [jvm_frontend.parse_class(_read_bytes_bounded(p)) for p in sorted(pinned_core)]
+        generated, closure, _ = jvm_frontend.lower_classes(classes, project)
+        core = directory / "frontend/generated/core.c"
+        if (_digest(closure) != _digest(methods)
+                or generated.encode() != _read_bytes_bounded(core)
+                or frontend_hashes.get("generated/core.c") != _hash_file(core)):
+            raise JvmIntegrateError("macOS JVM lowered roots or inlined helper closure differ from the original classes")
+
     project_root = project.get("project_root")
     if not isinstance(project_root, str):
         raise JvmIntegrateError("producer report has no project_root")
 
     return {
         "report_path": str(report_path), "report_sha256": _hash_file(report_path),
-        "backend": PRODUCER_BACKEND, "status": PRODUCER_OK_STATUS, "language": language,
+        "backend": PRODUCER_BACKEND, "status": PRODUCER_OK_STATUS, "language": language, "target": target,
         "name": project.get("name"), "project_root": str(_no_links(Path(os.path.abspath(project_root)))),
         "core_sources": [str(s) for s in project.get("sources", [])],
         "baseline": pinned_artifacts["baseline"], "protected": pinned_artifacts["protected"],
@@ -816,19 +859,29 @@ def _private_dirs(out_dir: Path) -> tuple:
     return priv_tmp, priv_home
 
 
-def _clean_jvm_env(out_dir: Path, jvm_compiler: dict, *, adapter=None, native_core=None) -> dict:
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-    java_dir = str(Path(jvm_compiler["java"]).parent)
+def _mac_env(out_dir: Path) -> dict:
     priv_tmp, priv_home = _private_dirs(out_dir)
-    env = {
-        "SystemRoot": sysroot, "windir": sysroot, "SystemDrive": "C:",
-        "PATH": os.pathsep.join([java_dir, sysroot + r"\System32", sysroot]),
-        "TEMP": str(priv_tmp), "TMP": str(priv_tmp),
-        "USERPROFILE": str(priv_home), "APPDATA": str(priv_home / "AppData" / "Roaming"),
-        "LOCALAPPDATA": str(priv_home / "AppData" / "Local"),
-        "JAVA_HOME": jvm_compiler["jdk_root"],
-        "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
-    }
+    return {"PATH": "/usr/bin:/bin", "TMPDIR": str(priv_tmp), "HOME": str(priv_home), "LANG": "en_US.UTF-8"}
+
+
+def _clean_jvm_env(out_dir: Path, jvm_compiler: dict, *, adapter=None, native_core=None, mac=False) -> dict:
+    if mac:
+        env = _mac_env(out_dir)
+        env["JAVA_HOME"] = jvm_compiler["jdk_root"]
+        env["PATH"] = str(Path(jvm_compiler["java"]).parent) + os.pathsep + env["PATH"]
+    else:
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        java_dir = str(Path(jvm_compiler["java"]).parent)
+        priv_tmp, priv_home = _private_dirs(out_dir)
+        env = {
+            "SystemRoot": sysroot, "windir": sysroot, "SystemDrive": "C:",
+            "PATH": os.pathsep.join([java_dir, sysroot + r"\System32", sysroot]),
+            "TEMP": str(priv_tmp), "TMP": str(priv_tmp),
+            "USERPROFILE": str(priv_home), "APPDATA": str(priv_home / "AppData" / "Roaming"),
+            "LOCALAPPDATA": str(priv_home / "AppData" / "Local"),
+            "JAVA_HOME": jvm_compiler["jdk_root"],
+            "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
+        }
     # The protected bootstrap loads these explicit absolute paths ONCE. Missing/unset
     # fails closed (no original algorithm fallback); the negative controls rely on it.
     if adapter is not None:
@@ -863,8 +916,8 @@ def _read_log(path) -> str:
     return Path(path).read_text(encoding="utf-8", errors="replace")
 
 
-def _strict_receipt_clean(receipt: dict) -> bool:
-    """STRICT full Windows-Job receipt predicate over a FULL persisted raw process
+def _strict_receipt_clean(receipt: dict, *, mac=False) -> bool:
+    """Require a clean POSIX group on macOS. Otherwise use the full Windows-Job receipt predicate over a FULL persisted raw process
     receipt (coordinated byte-for-byte with the service ``_receipt_clean``). An
     empty/partial receipt is NOT clean. Requires a positive int pid and an int
     returncode (bool rejected for both), ``timed_out``/``cancelled`` exactly False,
@@ -875,6 +928,8 @@ def _strict_receipt_clean(receipt: dict) -> bool:
     fail-closed controls run cleanly yet exit non-zero); returncode semantics are
     checked separately by the caller. This never accepts job_assigned=False or any
     missing cleanup field (early-review Engine item 1)."""
+    if mac:
+        return posix_receipt_clean(receipt)
     if not isinstance(receipt, dict):
         return False
     pid = receipt.get("pid")
@@ -922,11 +977,11 @@ def _persisted_receipt(proc: dict, log_prefix: Path) -> dict:
             "stdout_log": proc["stdout"], "stderr_log": proc["stderr"], "parsed": parsed}
 
 
-def _pin_tool(path) -> dict:
+def _pin_tool(path, *, limit=_MAX_FILE_BYTES) -> dict:
     """Pin an actual selected native tool by on-disk byte hash (cl.exe/link.exe)."""
     p = _no_links(Path(path))
-    size = _guarded_regular_file(p)
-    return {"path": str(p), "sha256": _hash_file(p), "bytes": size}
+    size = _guarded_regular_file(p, limit=limit)
+    return {"path": str(p), "sha256": _hash_file(p, limit=limit), "bytes": size}
 
 
 def _which_in(name: str, path_value: str) -> str:
@@ -983,7 +1038,7 @@ def _capture_native_sdk_env(native_toolchain: dict, out_dir: Path, *, real_stop:
                               out_dir, log_prefix, timeout=timeout, env=base_env, cancel_file=real_stop)
     rec = _persisted_receipt(proc, log_prefix)
     if proc.get("returncode") != 0 or not _strict_receipt_clean(rec["parsed"]):
-        raise JvmIntegrateError("fresh native SDK capture child failed its strict Windows receipt")
+        raise JvmIntegrateError("fresh native SDK capture child failed its strict process receipt")
     try:
         sdk_env = json.loads(_read_log(proc["stdout"]))
     except json.JSONDecodeError as exc:
@@ -1151,7 +1206,7 @@ def verify_staged_integrity(manifest: dict, pinned: dict, *, workspace_root, pha
             raise StagingIntegrityError("installed JVM toolchain changed during the run (%s)" % phase)
         tool_checks["jvm"] = "verified"
     if native_toolchain is not None:
-        fresh = _discover_native_toolchain(root)
+        fresh = _native_tools_for(root, pinned)
         if _digest(fresh["tool_hashes"]) != _digest(native_toolchain["tool_hashes"]):
             raise StagingIntegrityError("installed native toolchain changed during the run (%s)" % phase)
         tool_checks["native"] = "verified"
@@ -1354,12 +1409,13 @@ def _assemble_deploy_bundle(*, out: Path, app_classes_dir: Path, facade_classes_
     forbidden_shas |= set(facade.get("forbidden_original_shas", []))
     forbidden_shas.add(manifest["baseline_core"]["sha256"])
 
+    allowed = (".class", ".dylib", ".jar") if adapter_dll.suffix == ".dylib" else _DEPLOY_ALLOWED_SUFFIXES
     files, forbidden_hit = [], []
     for item in sorted(bundle.rglob("*")):
         if item.is_dir():
             continue
         rel = item.relative_to(bundle).as_posix()
-        if not rel.lower().endswith(_DEPLOY_ALLOWED_SUFFIXES):
+        if not rel.lower().endswith(allowed):
             raise JvmIntegrateError("non-allowlisted artifact in deployment bundle: " + rel)
         sha = _hash_file(item)
         if sha in forbidden_shas:
@@ -1412,6 +1468,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
     native_toolchain = prepared["native_toolchain"]
     jni_headers = prepared["jni_headers"]
     language = pinned["language"]
+    mac = pinned["target"] == MAC_TARGET
     producer = _facade_producer(pinned)      # FULL authentic producer report (hash-verified)
     native_core = Path(staging["native_core"])
     core_root = Path(staging["original_core_root"])
@@ -1452,7 +1509,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
                     % (directory, where, miss, extra, chg))
 
     def recheck_native_tools(where):
-        fresh = _discover_native_toolchain(root)
+        fresh = _native_tools_for(root, pinned)
         if _digest(fresh["tool_hashes"]) != _digest(native_toolchain["tool_hashes"]):
             raise StagingIntegrityError("installed native toolchain changed during execution (%s)" % where)
 
@@ -1471,7 +1528,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
                                   timeout=timeout_seconds, env=env, cancel_file=real_stop)
         rec = _persisted_receipt(proc, logs / log_label)      # read+hash the FULL persisted receipt
         rec["returncode"] = rec["parsed"].get("returncode")
-        rec["strict_clean"] = _strict_receipt_clean(rec["parsed"])
+        rec["strict_clean"] = _strict_receipt_clean(rec["parsed"], mac=mac)
         rec["cwd"] = str(directory)
         if rec["parsed"].get("cancelled") is True:
             stop_events.append(log_label)
@@ -1489,7 +1546,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
 
     def case_cmd(case_label, arm, rec):
         if not rec["strict_clean"]:
-            raise JvmIntegrateError("case arm %s:%s failed its strict Windows receipt" % (case_label, arm))
+            raise JvmIntegrateError("case arm %s:%s failed its strict process receipt" % (case_label, arm))
         comparison_commands.append({"label": "case:%s:%s" % (case_label, arm), "kind": "case_arm",
                                     "arm": arm, "case_label": case_label, "control": None,
                                     "receipt_path": rec["receipt_path"], "receipt_sha256": rec["receipt_sha256"],
@@ -1497,21 +1554,47 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
 
     def control_cmd(short, rec):
         if not rec["strict_clean"]:
-            raise JvmIntegrateError("control %s failed its strict Windows receipt" % short)
+            raise JvmIntegrateError("control %s failed its strict process receipt" % short)
         comparison_commands.append({"label": "control:%s" % short, "kind": "control",
                                     "arm": None, "case_label": None, "control": short,
                                     "receipt_path": rec["receipt_path"], "receipt_sha256": rec["receipt_sha256"],
                                     "stdout_log": rec["stdout_log"], "stderr_log": rec["stderr_log"]})
 
-    # (A) Fresh native SDK capture through the trusted developer shell (own full
-    # strict pinned receipt); integrity/trusted are verified immediately before
-    # (preflight) and after (between_check).
-    capture = _capture_native_sdk_env(native_toolchain, out, real_stop=real_stop, timeout=timeout_seconds)
-    sdk_env = capture["sdk_env"]
-    native_env = _clean_native_env(out, sdk_env)
-    preparation_commands.append(capture["prep_entry"])
-    _verify_trusted_inputs(trusted_norm, workspace_root=root, phase="after:sdk-capture")
-    between_check("after:sdk-capture")
+    # (A) Resolve the SDK and tools using an explicit environment and bounded,
+    # independently logged children. Never inherit a shell's SDK or classpath.
+    if mac:
+        native_env = _mac_env(out)
+        xcrun = native_toolchain["xcrun"]
+
+        def discover(label, *args):
+            receipt = run([xcrun, "--sdk", "macosx", *args], label, env=native_env)
+            prep_entry(label, "sdk_capture", xcrun, receipt)
+            value = _read_bytes_bounded(receipt["stdout_log"], limit=4096).decode().rstrip("\n")
+            path = Path(value)
+            if not path.is_absolute() or ".." in path.parts or any(ord(c) < 32 for c in value):
+                raise JvmIntegrateError("invalid xcrun path for " + label)
+            _reserved_guard(path)
+            return path
+
+        # The versioned Apple SDK name may itself be a symlink to MacOSX.sdk.
+        # Consume its physical sibling only. Compiler and linker links are refused.
+        sdk = discover("sdk-capture", "--show-sdk-path")
+        _no_links(sdk.parent)
+        physical = sdk.resolve(strict=True)
+        if physical.parent != sdk.parent or physical.suffix != ".sdk" or not physical.is_dir():
+            raise JvmIntegrateError("unexpected macOS SDK location")
+        sdk_env = {"SDKROOT": str(_no_links(physical))}
+        native_env.update(sdk_env)
+        cl = str(_no_links(discover("find-clang", "--find", "clang")))
+        link = str(_no_links(discover("find-ld", "--find", "ld")))
+        capture = {}
+    else:
+        capture = _capture_native_sdk_env(native_toolchain, out, real_stop=real_stop, timeout=timeout_seconds)
+        sdk_env = capture["sdk_env"]
+        native_env = _clean_native_env(out, sdk_env)
+        preparation_commands.append(capture["prep_entry"])
+        _verify_trusted_inputs(trusted_norm, workspace_root=root, phase="after:sdk-capture")
+        between_check("after:sdk-capture")
 
     # (B) Generate + pin facades (pin every generated source so it is re-checked
     # around every subsequent compiler, early-review Engine item 7).
@@ -1520,27 +1603,45 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
     for rel, meta in facade_bundle["pinned_files"].items():
         pinned_singletons["generated:" + rel] = (meta["path"], meta["sha256"])
 
-    # Pin the ACTUAL selected MSVC cl.exe + link.exe by on-disk byte hash (honestly
-    # bounded native-tool pinning; this is NOT a full SDK/OS pin -- see limitations).
+    # Pin the actual compiler and linker across compilation. Apple Clang may
+    # exceed the normal 64 MiB input cap, so use the project's tool-only bound.
     recheck_native_tools("adapter:pre")
-    cl = _which_in("cl.exe", sdk_env.get("PATH", ""))
-    link = _which_in("link.exe", sdk_env.get("PATH", ""))
-    tool_pins = {"cl.exe": _pin_tool(cl), "link.exe": _pin_tool(link)}
     native_build_dir = out / "native_build"
     native_build_dir.mkdir(parents=True)
-    adapter_dll = native_build_dir / "antirea_adapter.dll"
-    adapter_argv = [cl, "/nologo", "/O2", "/MT", "/LD",
-                    "/I", jni_headers["include_dir"], "/I", jni_headers["win32_dir"],
-                    "/I", facade_bundle["jni_include_dir"], *facade_bundle["adapter_sources"],
-                    "/Fe:" + str(adapter_dll)]
-    rec = run(adapter_argv, "cl-adapter", env=native_env, cwd=native_build_dir)
+    if mac:
+        label = "clang-adapter"
+        adapter_dll = native_build_dir / "libantirea_adapter.dylib"
+        adapter_argv = [cl, "--target=" + MAC_TARGET, "-isysroot", sdk_env["SDKROOT"],
+                        "-fuse-ld=" + link, "-std=c11", "-O2", "-dynamiclib",
+                        "-I", jni_headers["include_dir"], "-I", jni_headers["darwin_dir"],
+                        "-I", facade_bundle["jni_include_dir"], *facade_bundle["adapter_sources"],
+                        "-install_name", "@rpath/" + adapter_dll.name, "-o", str(adapter_dll)]
+    else:
+        label = "cl-adapter"
+        cl = _which_in("cl.exe", sdk_env.get("PATH", ""))
+        link = _which_in("link.exe", sdk_env.get("PATH", ""))
+        adapter_dll = native_build_dir / "antirea_adapter.dll"
+        adapter_argv = [cl, "/nologo", "/O2", "/MT", "/LD",
+                        "/I", jni_headers["include_dir"], "/I", jni_headers["win32_dir"],
+                        "/I", facade_bundle["jni_include_dir"], *facade_bundle["adapter_sources"],
+                        "/Fe:" + str(adapter_dll)]
+
+    def adapter_tools():
+        if mac:
+            return {"clang": _pin_tool(cl, limit=512 << 20), "ld": _pin_tool(link, limit=512 << 20)}
+        return {"cl.exe": _pin_tool(cl), "link.exe": _pin_tool(link)}
+
+    tool_pins = adapter_tools()
+    if _jni_headers(jvm_compiler, mac=mac) != jni_headers:
+        raise StagingIntegrityError("JDK JNI headers changed before compilation")
+    rec = run(adapter_argv, label, env=native_env, cwd=native_build_dir)
     recheck_native_tools("adapter:post")
     if rec["returncode"] != 0 or not rec["strict_clean"] or not adapter_dll.is_file():
-        raise JvmIntegrateError("JNI adapter compile failed its strict receipt or produced no DLL")
-    if _pin_tool(cl)["sha256"] != tool_pins["cl.exe"]["sha256"] or _pin_tool(link)["sha256"] != tool_pins["link.exe"]["sha256"]:
-        raise StagingIntegrityError("selected MSVC cl/link tool bytes changed around the adapter compile")
-    prep_entry("cl-adapter", "native_compile", cl, rec)
-    pinned_singletons["adapter.dll"] = (str(adapter_dll), _hash_file(adapter_dll))
+        raise JvmIntegrateError("JNI adapter compile failed its strict receipt or produced no library")
+    if adapter_tools() != tool_pins or _jni_headers(jvm_compiler, mac=mac) != jni_headers:
+        raise StagingIntegrityError("compiler, linker or JNI headers changed during adapter compilation")
+    prep_entry(label, "native_compile", cl, rec)
+    pinned_singletons["adapter"] = (str(adapter_dll), _hash_file(adapter_dll))
 
     # (C) Compile the ordinary caller against the ORIGINAL core (bytecode preserved).
     app_classes_dir = out / "app_classes"
@@ -1556,7 +1657,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
                     "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", "-kotlin-home", jvm_compiler["kotlin_home"],
                     "-jdk-home", jvm_compiler["jdk_root"], "-jvm-target", "21", "-no-stdlib", "-no-reflect",
                     "-classpath", app_cp, "-d", str(app_classes_dir), *app_src]
-    rec = run(app_argv, "compile-app", env=_clean_jvm_env(out, jvm_compiler))
+    rec = run(app_argv, "compile-app", env=_clean_jvm_env(out, jvm_compiler, mac=mac))
     if rec["returncode"] != 0 or not rec["strict_clean"]:
         raise JvmIntegrateError("ordinary caller compile failed its strict receipt")
     app_classfiles = sorted(p.relative_to(app_classes_dir).as_posix() for p in app_classes_dir.rglob("*.class"))
@@ -1571,7 +1672,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
     facade_classes_dir.mkdir(parents=True)
     facade_argv = [jvm_compiler["javac"], "-proc:none", "-implicit:none", "-encoding", "UTF-8",
                    "-g:none", "--release", "21", "-d", str(facade_classes_dir), *facade_bundle["java_sources"]]
-    rec = run(facade_argv, "compile-facade", env=_clean_jvm_env(out, jvm_compiler))
+    rec = run(facade_argv, "compile-facade", env=_clean_jvm_env(out, jvm_compiler, mac=mac))
     if rec["returncode"] != 0 or not rec["strict_clean"]:
         raise JvmIntegrateError("facade compile failed its strict receipt")
     produced_rel = set(p.relative_to(facade_classes_dir).as_posix() for p in facade_classes_dir.rglob("*.class"))
@@ -1607,8 +1708,8 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
     kotlin_runtime = [jvm_compiler["kotlin_stdlib"]] if language == "kotlin" else []
     original_cp = os.pathsep.join([str(app_classes_dir), str(core_root), *kotlin_runtime])
     protected_cp = os.pathsep.join([str(app_classes_dir), str(facade_classes_dir), *kotlin_runtime])
-    base_env = _clean_jvm_env(out, jvm_compiler)
-    protected_env = _clean_jvm_env(out, jvm_compiler, adapter=adapter_dll, native_core=native_core)
+    base_env = _clean_jvm_env(out, jvm_compiler, mac=mac)
+    protected_env = _clean_jvm_env(out, jvm_compiler, mac=mac, adapter=adapter_dll, native_core=native_core)
 
     def run_java(classpath, args, env, log_label):
         rec = run([jvm_compiler["java"], "-cp", classpath, spec["main_class"], *args], log_label, env=env)
@@ -1653,20 +1754,20 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
     control_ok = (control["returncode"] == control_case["expect"]["returncode"]
                   and control["stdout_bytes"] == control_expect_bytes and control["strict_clean"])
     control_stdout_bytes = control["stdout_bytes"]
-    absent_core = out / "_absent_core.dll"
-    absent_adapter = out / "_absent_adapter.dll"
+    absent_core = out / ("_absent_core" + native_core.suffix)
+    absent_adapter = out / ("_absent_adapter" + adapter_dll.suffix)
     control_variants = {
-        "missing_core": _clean_jvm_env(out, jvm_compiler, adapter=adapter_dll, native_core=absent_core),
-        "unset_core": _clean_jvm_env(out, jvm_compiler, adapter=adapter_dll),
-        "missing_adapter": _clean_jvm_env(out, jvm_compiler, adapter=absent_adapter, native_core=native_core),
-        "unset_adapter": _clean_jvm_env(out, jvm_compiler, native_core=native_core),
+        "missing_core": _clean_jvm_env(out, jvm_compiler, mac=mac, adapter=adapter_dll, native_core=absent_core),
+        "unset_core": _clean_jvm_env(out, jvm_compiler, mac=mac, adapter=adapter_dll),
+        "missing_adapter": _clean_jvm_env(out, jvm_compiler, mac=mac, adapter=absent_adapter, native_core=native_core),
+        "unset_adapter": _clean_jvm_env(out, jvm_compiler, mac=mac, native_core=native_core),
     }
     route_proofs = {}
     for short, env in control_variants.items():
         dep = run_java(protected_cp, control_case["args"], env, "route-" + short)
         control_cmd(short, dep)
         rc = dep["returncode"]
-        failed_cleanly = dep["strict_clean"] and isinstance(rc, int) and rc != 0
+        failed_cleanly = dep["strict_clean"] and isinstance(rc, int) and (rc > 0 if mac else rc != 0)
         silent_fallback = isinstance(rc, int) and rc == 0 and dep["stdout_bytes"] == control_stdout_bytes
         route_proofs[short] = {"variant": short, "deployable_rc": rc, "failed_cleanly": failed_cleanly,
                                "silent_fallback_detected": silent_fallback,
@@ -1713,7 +1814,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
     }
     staging_block = {
         "native_core_sha256": staging["native_core_sha256"],
-        "jni_adapter": str(adapter_dll), "jni_adapter_sha256": pinned_singletons["adapter.dll"][1],
+        "jni_adapter": str(adapter_dll), "jni_adapter_sha256": pinned_singletons["adapter"][1],
         "generated_sources_pinned": len(facade_bundle["pinned_files"]),
     }
     evidence = {
@@ -1725,7 +1826,7 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
         "jni_headers": jni_headers["headers"],
         "facade_report": facade_bundle["report"],
         "app_classfiles": app_classfiles, "facade_classfiles": facade_classfiles,
-        "adapter_dll": {"path": str(adapter_dll), "sha256": pinned_singletons["adapter.dll"][1]},
+        "adapter_dll": {"path": str(adapter_dll), "sha256": pinned_singletons["adapter"][1]},
         "between_children_checks": True,
         "trusted_inputs_verification": {
             "declared_count": len(trusted_norm), "verified": True,
@@ -1734,16 +1835,13 @@ def build_and_compare(prepared: dict, staging: dict, cases: list, *, workspace_r
             "no_code_executed_from_records": True},
         "limitations": [
             "Sampled exact-stdout/exit equivalence of one owned application; not an exhaustive proof.",
-            "Bounded owned child processes under a minimal private allowlisted env with a full Windows Job "
-            "receipt (strict: job empty, handle closed, parent exit confirmed); cleanup is NOT an atomic "
-            "security sandbox and process ownership is not a security boundary.",
-            "The protected native core is a REUSED pinned producer artifact re-verified from disk, NOT a "
-            "fresh protected-native build; only the caller, generated facade/runtime classes and the JNI "
-            "adapter DLL are freshly compiled here.",
-            "Native-tool pinning covers the SELECTED cl.exe and link.exe bytes and the consumed JDK JNI "
-            "headers plus the allowlisted SDK env; it is NOT a full MSVC/Windows-SDK/OS byte pin.",
-            "Kotlin core + app module metadata (META-INF/*.kotlin_module) is pinned for faithful compilation "
-            "but is never deployed; the bundle is classfiles + DLLs + runtime JAR(s) only.",
+            "Processes use a private allowlisted environment. Cleanup checks cover only the Windows Job "
+            "or POSIX group and do not provide a security sandbox.",
+            "The native core is a pinned producer artifact. The caller, generated facade/runtime classes and "
+            "JNI library are compiled during integration.",
+            "Tool hashes cover the selected compiler, linker and JNI headers. System SDK files are outside this scope.",
+            "Kotlin module metadata is retained for compilation only. The bundle contains classfiles, native libraries "
+            "and any required runtime JARs.",
             "The fail-closed controls reuse the first success (returncode==0) case; if that case does NOT "
             "exercise the native route, the missing/unset core+adapter variants cannot fail closed and the "
             "integration FAILS -- it is never reported as a faked success.",
@@ -1801,7 +1899,7 @@ def _plan_fingerprint(input_snapshot, pinned, jvm_digest, native_digest, jni_dig
     return _digest({
         "schema": PLAN_SCHEMA_VERSION, "input_snapshot": input_snapshot,
         "pinned": {k: pinned[k] for k in ("report_sha256", "protected", "baseline",
-                                          "contract_sha256", "language", "native_library",
+                                          "contract_sha256", "language", "target", "native_library",
                                           "original_classes")},
         "jvm_digest": jvm_digest, "native_digest": native_digest, "jni_digest": jni_digest,
         "engine_binding": {n: e["sha256"] for n, e in engine_binding.items()},
@@ -1815,8 +1913,8 @@ def plan(producer_report_path, integration_spec_path, application_contract_path,
     spec = load_integration_spec(integration_spec_path, workspace_root=root, pinned=pinned)
     contract = load_application_contract(application_contract_path, workspace_root=root)
     jvm_compiler = _discover_jvm_toolchain(pinned["language"])
-    native_toolchain = _discover_native_toolchain(root)
-    jni_headers = _jni_headers(jvm_compiler)
+    native_toolchain = _native_tools_for(root, pinned)
+    jni_headers = _jni_headers(jvm_compiler, mac=pinned["target"] == MAC_TARGET)
     engine_binding = _engine_binding()
     workspace_identity = _workspace_identity(workspace)
     _no_links(workspace.out_dir)
@@ -1965,7 +2063,7 @@ def project_service_contract() -> dict:
                                    "{missing_core,unset_core,missing_adapter,unset_adapter}; entry keys subset of "
                                    "{label,kind,arm,case_label,control,receipt_path,receipt_sha256,stdout_log,stderr_log}",
             "preparation_commands": "top-level [{label,kind,tool,cwd,receipt_path,receipt_sha256,stdout_log,stderr_log}] "
-                                    "for sdk-capture + cl-adapter + compile-app + compile-facade (full clean pinned receipts)",
+                                    "for SDK discovery, JNI adapter compilation and both class compilations",
         },
         "deployment_schema": {
             "path": "absolute bundle directory",
@@ -1973,8 +2071,8 @@ def project_service_contract() -> dict:
             "allowlist": "sorted list of file relpaths, equal to the files manifest keyset",
             "main_class": "spec.main_class",
             "classpath_entries": "'.' (the bundle root IS the class root) plus optional 'lib/<kotlin-stdlib>.jar'",
-            "jni_adapter": "relative DLL member path inside the bundle (native/<adapter>.dll)",
-            "native_core": "relative DLL member path inside the bundle (native/<core>.dll)",
+            "jni_adapter": "bundle-relative JNI adapter (.dll or .dylib)",
+            "native_core": "bundle-relative core (.dll or .dylib)",
             "forbidden_absent": "True: no deployed file carries original core/baseline bytes",
             "excludes": ["original core classes (facade-substituted)", "original algorithms/private helpers",
                          "source", "IR", "reports", "baseline", "native link intermediates",
@@ -1983,6 +2081,8 @@ def project_service_contract() -> dict:
                           "runs java -cp <joined relocated entries> main_class args (no arbitrary launch commands)",
         },
         "strict_child_receipt": {
+            "macos_preparation": ["sdk-capture", "find-clang", "find-ld", "clang-adapter", "compile-app", "compile-facade"],
+            "macos_predicate": "antirea.process.posix_receipt_clean on all persisted receipts, with expected exits checked separately",
             "required_for": ["sdk-capture", "cl-adapter", "compile-app", "compile-facade",
                              "every case original/protected arm", "every control"],
             "predicate": "positive int pid, int returncode (no bool), timed_out/cancelled exactly False, "
@@ -1992,6 +2092,7 @@ def project_service_contract() -> dict:
             "receipt_binding": "receipt_sha256 == sha256 of the persisted *.process.json (service re-reads it)",
         },
         "native_jni_environment": {
+            "macos": "xcrun selects the SDK, Clang and ld. Hashes cover the selected tools and include/darwin JNI definitions.",
             "toolchain_discovery": "antirea.native_build._toolchain (pinned .tools/kagura-toolchain.json developer shell)",
             "sdk_capture": "fresh capture through the trusted developer shell; only allowlisted SDK vars "
                            + ", ".join(SDK_ENV_NAMES) + "; explicit ProgramFiles/ProgramData selectors",
@@ -2017,7 +2118,7 @@ def project_service_contract() -> dict:
             "stop_sources": ["real_workspace_stop_always", "optional_fixture_cancellation_additive_only"],
             "caveats": ["net-change detection across the run, not transient swap-and-restore",
                         "SHA-256 content hashes, not a cryptographically signed report",
-                        "Windows Job cleanup is cleanup evidence, not an atomic security sandbox"],
+                        "Windows Job and POSIX process group cleanup cannot establish sandboxing"],
         },
         "provenance_model": {
             "native_producer": "caller-declared reuse of a hash-pinned jvm_frontend artifact, re-verified from disk",
@@ -2063,7 +2164,7 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
     Consumes a pinned ``jvm_frontend`` producer report (REUSED protected native core,
     re-verified from disk -> ``fresh_protected_native_build`` False), freshly stages and
     compiles the ordinary caller against the original core, generates + compiles the
-    facade/runtime classes and the JNI adapter DLL, and compares the ORIGINAL vs
+    facade/runtime classes and the JNI adapter library, and compares the ORIGINAL vs
     PROTECTED arms over the EXPLICIT application-samples contract (exact stdout + exit
     status on every case). Persists ``output_dir/integration.json`` and returns the
     disclosed report. ``status`` is ``jvm_application_samples_passed`` only after
@@ -2090,7 +2191,7 @@ def run_integration(*, producer_report_path, integration_spec_path, application_
         "schema_version": SCHEMA_VERSION, "status": status,
         "scope": "jvm_producer_bound_ordinary_app_integration",
         "integration_mode": "explicit_source_integrate",
-        "language": pinned["language"], "main_class": prepared["spec"]["main_class"],
+        "language": pinned["language"], "target": pinned["target"], "main_class": prepared["spec"]["main_class"],
         "plan_fingerprint": prepared["plan_fingerprint"], "plan_round_trip_through_json": True,
         "facade_module": TRUSTED_FACADE_MODULE, "engine_binding": prepared["engine_binding"],
         "plan_input_snapshot": prepared["input_snapshot"],

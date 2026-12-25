@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "rust-native-core",
+  "language": "rust",
+  "target": "aarch64-apple-darwin",
+  "sources": ["core.rs"],
+  "functions": ["native_transform"]
+}

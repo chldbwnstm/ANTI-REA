@@ -3,14 +3,18 @@
 Windows uses a kill-on-close Job Object where assignment is available. Assignment
 occurs immediately *after* Popen starts the child, so this is not an atomic launch
 or a security sandbox. Fallback cleanup is deliberately labelled best-effort.
+On POSIX, receipts cover the new process group only. Descendants that leave
+the group are outside this check.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 
 
@@ -167,7 +171,53 @@ def stop_tree(process: subprocess.Popen) -> dict:
     except (OSError, subprocess.TimeoutExpired) as exc:
         result["parent_wait_error"] = f"{type(exc).__name__}: {exc}"
     result["parent_exit_confirmed"] = process.poll() is not None
+    if result["status"] == "group_kill_requested" and result["parent_exit_confirmed"]:
+        # A successful signal does not imply that all members have exited.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                result["status"] = "group_absent"
+                break
+            except PermissionError as exc:
+                # macOS can report EPERM briefly as an orphan exits after SIGKILL.
+                if time.monotonic() >= deadline:
+                    result["error"] = f"{type(exc).__name__}: {exc}"
+                    break
+            except OSError as exc:
+                result["error"] = f"{type(exc).__name__}: {exc}"
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
     return result
+
+
+def posix_receipt_clean(receipt: dict) -> bool:
+    """Check a full run_logged receipt. Callers validate expected exit codes separately."""
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("cleanup"), dict):
+        return False
+    cleanup = receipt["cleanup"]
+    pid = receipt.get("pid")
+    return (type(pid) is int and pid > 0 and type(receipt.get("returncode")) is int
+            and receipt.get("timed_out") is False and receipt.get("cancelled") is False
+            and receipt.get("error") is None and receipt.get("post_cleanup_wait_error") is None
+            and cleanup.get("method") == "posix_process_group" and cleanup.get("status") == "group_absent"
+            and type(cleanup.get("parent_pid")) is int and cleanup["parent_pid"] == pid
+            and cleanup.get("parent_exit_confirmed") is True
+            and cleanup.get("error") is None and cleanup.get("parent_wait_error") is None)
+
+
+def worker_cleanup_verified(receipt: dict) -> bool:
+    """Require an empty POSIX group or an empty, closed Windows Job for a validator."""
+    if os.name == "posix":
+        return posix_receipt_clean(receipt)
+    cleanup = receipt.get("cleanup") or {}
+    return (os.name == "nt" and cleanup.get("job_assigned") is True
+            and cleanup.get("parent_exit_confirmed") is True and cleanup.get("job_handle_closed") is True
+            and type(cleanup.get("active_after")) is int and cleanup["active_after"] == 0
+            and cleanup.get("status") == "assigned_job_empty")
 
 
 def run_logged(argv: list[str], directory: Path, log_prefix: Path,
@@ -191,18 +241,28 @@ def run_logged(argv: list[str], directory: Path, log_prefix: Path,
     error = None
     wait_error = None
     communicated = False
-    with log_prefix.with_suffix(".stdout.log").open("w", encoding="utf-8") as out, \
+    with ExitStack() as streams, \
+            log_prefix.with_suffix(".stdout.log").open("w", encoding="utf-8") as out, \
             log_prefix.with_suffix(".stderr.log").open("w", encoding="utf-8") as err:
         try:
-            if cancel_file is not None and cancel_file.exists():
-                cancelled = True
-            else:
+            source = subprocess.PIPE
+            cancelled = cancel_file is not None and cancel_file.exists()
+            if os.name == "posix" and cancel_file is not None and stdin and not cancelled:
+                # On POSIX a timed-out communicate(input) may leave a partial pipe
+                # write that communicate(None) never resumes. Poll only for exit,
+                # using an anonymous, private stdin file for cancellable inputs.
+                source = streams.enter_context(tempfile.TemporaryFile(dir=log_prefix.parent))
+                source.write(stdin.encode("utf-8"))
+                source.seek(0)
+                stdin = None
+                cancelled = cancel_file.exists()
+            if not cancelled:
                 if os.name == "nt":
                     try:
                         job = _WindowsJob()
                     except (OSError, AttributeError) as exc:
                         job_error = f"{type(exc).__name__}: {exc}"
-                child = subprocess.Popen(argv, cwd=directory, env=env, stdin=subprocess.PIPE,
+                child = subprocess.Popen(argv, cwd=directory, env=env, stdin=source,
                                          stdout=out, stderr=err, text=True, encoding="utf-8",
                                          **options)
                 if job is not None:

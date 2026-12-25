@@ -28,7 +28,7 @@ source, source map, baseline, IR or report ever enters a runtime tree.
 
 This module STAGES ONLY. It never runs the application. The only child process it
 may launch is the reviewed, fixed transpile-reference compiler (TS, and pure JS
-export->CJS), bounded under run_logged with a private env/TEMP and Windows Job
+export->CJS), bounded under run_logged with a private env/TEMP and cleanup
 receipts; the engine runs and compares the arms. A successful staging is not
 functional preservation, performance acceptance or attack-resistance evidence.
 
@@ -49,6 +49,7 @@ import re
 import time
 
 from . import jvm_app_integration as safe, process
+from .script_app_integration import _clean_env, _receipt_clean
 
 LANGUAGES = ("javascript", "typescript")
 PURE_BACKEND = "javascript_vm"
@@ -301,22 +302,6 @@ def _verify_pins(pins: dict, stop_file) -> None:
             raise ScriptJavaScriptApplicationError("pinned input changed on disk around the transpile child: " + path)
 
 
-def _node_env(output_dir: Path, node_path: str) -> dict:
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-    node_dir = str(Path(node_path).parent)
-    priv_tmp, priv_home = safe._private_dirs(output_dir)
-    return {
-        "SystemRoot": sysroot, "windir": sysroot, "SystemDrive": "C:",
-        "COMSPEC": str(Path(sysroot) / "System32" / "cmd.exe"),
-        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
-        "PATH": os.pathsep.join([node_dir, sysroot + r"\System32", sysroot]),
-        "TEMP": str(priv_tmp), "TMP": str(priv_tmp), "USERPROFILE": str(priv_home),
-        "APPDATA": str(priv_home / "AppData" / "Roaming"),
-        "LOCALAPPDATA": str(priv_home / "AppData" / "Local"),
-        "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
-    }
-
-
 def _reject_specifiers(specifiers, where: str) -> None:
     if not isinstance(specifiers, list) or len(specifiers) > 4096:
         raise ScriptJavaScriptApplicationError("helper did not report a bounded specifier list for " + where)
@@ -358,7 +343,7 @@ def _run_reference(*, helper: dict, node: dict, typescript: dict, language: str,
     argv = [node["path"], "--no-addons", helper["path"], typescript["path"]]
     prefix = logs_dir / "001"
     proc = process.run_logged([str(a) for a in argv], output_dir, prefix, min(int(remaining), 600),
-                              env=_node_env(output_dir, node["path"]), stdin=request_text,
+                              env=_clean_env(output_dir, node["path"], "javascript"), stdin=request_text,
                               cancel_file=Path(os.path.abspath(stop_file)) if stop_file is not None else None)
     _verify_pins(pins, stop_file)                                   # post-child integrity
     if time.monotonic() > deadline:
@@ -366,7 +351,7 @@ def _run_reference(*, helper: dict, node: dict, typescript: dict, language: str,
     record = _wrap(safe._persisted_receipt, proc, prefix)
     if proc != record["parsed"]:
         raise ScriptJavaScriptApplicationError("returned and persisted transpile receipts differ")
-    if not safe._strict_receipt_clean(record["parsed"]) or record["parsed"].get("returncode") != 0:
+    if not _receipt_clean(record["parsed"]) or record["parsed"].get("returncode") != 0:
         raise ScriptJavaScriptApplicationError("transpile-reference child did not exit cleanly with returncode 0")
     reply_bytes = _wrap(safe._read_bytes_bounded, record["stdout_log"], limit=MAX_PREP_STDOUT_BYTES)
     _wrap(safe._read_bytes_bounded, record["stderr_log"], limit=MAX_PREP_STDOUT_BYTES)
@@ -646,7 +631,7 @@ def prepare_application(*, source_root, input_files, protected_source, entrypoin
         "trusted_inputs_declared": len(trusted_inputs),
     }
     limitations = [
-        "Adapter stages only; it never runs the application. The sole child it may launch is the fixed, reviewed transpile-reference compiler, bounded under run_logged with a private env/TEMP and Windows-Job receipts.",
+        "Adapter stages only; it never runs the application. The sole child it may launch is the fixed, reviewed transpile-reference compiler, bounded under run_logged with a private env/TEMP and cleanup receipts.",
         "The original core is an INDEPENDENT runnable CommonJS rendering (pure: pinned export->CJS transpile; mixed-JS: raw bytes; mixed-TS: pinned transpile); the producer baseline/IR is never used as application truth.",
         "The protected core is the EXACT reused producer protected artifact; original selected bodies are not present in it (per producer coverage) and the original/baseline core bytes are excluded from the protected arm.",
         "Ordinary .ts files are independently transpiled to .js with one pinned option set in both arms (type erasure + runtime-construct emission only; no full type check, no project graph, no declaration/JSX/ESM-runtime files); .js/.cjs/.json/.txt are preserved byte-for-byte.",

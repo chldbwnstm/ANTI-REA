@@ -14,7 +14,7 @@ rejected cleanly without touching its routes.
 
 The heavy lifting (plan -> serialize -> load -> prepare -> validate, the
 byte-preserving source transform, tamper-evident staging, and bounded owned child
-processes with Windows Job cleanup) is performed by the owned trusted engine module
+processes with Windows Job or POSIX group cleanup) is performed by the owned trusted engine module
 :mod:`antirea.csharp_app_integration`, loaded lazily BY TRUSTED NAME only. This
 module owns the public service contract: it binds the existing source
 plan/result/report, recomputes the source toolchain and project snapshot before
@@ -26,9 +26,8 @@ Scope / non-claims (fail closed, never overclaim):
   * The native core is REUSED from the pinned producer artifact and re-verified
     from disk; it is NOT freshly built here (``fresh_protected_native_build`` is
     always False), even when the producer was built moments earlier.
-  * Bounded owned child processes with Windows Job cleanup are cleanup evidence,
-    not an atomic security sandbox, and process ownership is not a security
-    boundary.
+  * Windows Jobs and POSIX process groups only account for children within the
+    job or group. Process ownership does not provide a security sandbox.
   * Sampled functional equivalence over explicit cases only. Performance, defense
     strength and external-attack resistance remain ``not_evaluated``.
 
@@ -44,10 +43,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import uuid
 
+from .native_build import MAC_TARGET
+from .process import posix_receipt_clean
 from .protectors import ProtectorError, _job_lock, _json, _no_links, _read
 
 
@@ -411,7 +413,7 @@ def _bounded_source(path: Path, engine_out: Path, label: str) -> bytes:
 def _package_bundle(deploy_dir: Path, *, engine_out: Path, project_name: str, native_library: str,
                     protected_dll: Path, runtimeconfig: Path, native_core: Path,
                     expected_protected_sha: str, expected_runtimeconfig_sha: str,
-                    expected_native_sha: str) -> dict:
+                    expected_native_sha: str, target: str | None = None) -> dict:
     """Copy ONLY the three engine-confined deployable files into a fresh bundle.
 
     No original source, IR, reference assemblies or build logs are included. Each
@@ -428,7 +430,10 @@ def _package_bundle(deploy_dir: Path, *, engine_out: Path, project_name: str, na
         raise CSharpApplicationError("native_library must be a simple identifier")
     managed_name = project_name + ".dll"
     config_name = project_name + ".runtimeconfig.json"
-    native_name = native_library + ".dll"
+    suffix = ".dylib" if target == MAC_TARGET else ".dll"
+    if native_core.suffix.lower() != suffix:
+        raise CSharpApplicationError("native core extension disagrees with the planned target")
+    native_name = native_library + suffix
     allow = {managed_name, config_name, native_name}
     if len(allow) != 3:
         raise CSharpApplicationError("deployment file names collide; refusing ambiguous bundle")
@@ -569,6 +574,8 @@ def _classify_child_issues(engine_report) -> dict:
             unclean = (os.name == "nt"
                        and (cmd.get("cleanup_status") not in (None, "assigned_job_empty")
                             or cmd.get("job_handle_closed") is False))
+            if os.name == "posix":
+                unclean = not posix_receipt_clean(cmd)
             if cmd.get("timed_out") or cmd.get("cancelled") or unclean:
                 infra.append({"label": cmd.get("label"), "timed_out": cmd.get("timed_out"),
                               "cancelled": cmd.get("cancelled"), "cleanup_status": cmd.get("cleanup_status"),
@@ -658,9 +665,11 @@ def _receipt_infra_clean(receipt: dict) -> bool:
     """Infrastructure-clean predicate over a FULL persisted raw receipt. Requires a
     real positive int pid and int returncode (bool rejected), timed_out/cancelled
     exactly False, no error fields, and the same complete owned-child cleanup record
-    the engine's ``_clean_completion`` demands (full Windows Job accounting on nt; a
-    confirmed parent exit elsewhere). A non-zero returncode is still clean --
+    the engine's ``_clean_completion`` demands (Windows Job or POSIX group).
+    A non-zero returncode is still clean --
     expected-exception cases and fail-closed controls exit non-zero yet cleanly."""
+    if os.name == "posix":
+        return posix_receipt_clean(receipt)
     if not isinstance(receipt, dict):
         return False
     pid = receipt.get("pid")
@@ -676,9 +685,7 @@ def _receipt_infra_clean(receipt: dict) -> bool:
     c = receipt.get("cleanup")
     if not isinstance(c, dict) or c.get("parent_exit_confirmed") is not True:
         return False
-    if os.name != "nt":
-        return True
-    return (c.get("method") == "windows_job" and c.get("job_assigned") is True
+    return (os.name == "nt" and c.get("method") == "windows_job" and c.get("job_assigned") is True
             and c.get("parent_pid") == pid
             and isinstance(c.get("active_after"), int) and not isinstance(c.get("active_after"), bool)
             and c.get("active_after") == 0 and c.get("status") == "assigned_job_empty"
@@ -906,6 +913,13 @@ def _launch_instructions(deploy_dir: Path, bundle: dict, cases) -> list:
     native_path = str(deploy_dir / bundle["native_core"])
     managed_path = str(deploy_dir / bundle["managed_dll"])
     example = _example_args(cases)
+    if bundle["native_core"].endswith(".dylib"):
+        return [
+            "Run this example from the application contract in a macOS shell.",
+            "ANTIREA_NATIVE_CORE=" + shlex.quote(native_path) + " " +
+            shlex.join(["dotnet", "exec", managed_path, *example]),
+            "The managed DLL fails closed if ANTIREA_NATIVE_CORE is unset or the native core is absent.",
+        ]
     example_str = " ".join('"%s"' % a for a in example) if example else "<app-defined arguments>"
     return [
         "Set the native-core binding to the bundled native DLL:",
@@ -1111,7 +1125,7 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
             "limitations": [
                 "Explicit application execution step; not an implicit part of source plan/build.",
                 "Native core is the reused pinned producer artifact re-verified from disk, not a fresh build.",
-                "Bounded owned child processes with Windows Job cleanup; cleanup is not an atomic sandbox.",
+                "Windows Job or POSIX process group cleanup does not provide a security sandbox.",
                 "Sampled functional equivalence over explicit cases; performance/defense/attack not_evaluated.",
             ],
         }
@@ -1211,7 +1225,7 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
                     protected_dll=Path(dep["dll"]), runtimeconfig=Path(rc_pin["path"]),
                     native_core=Path(staging["native_core"]),
                     expected_protected_sha=dep["sha256"], expected_runtimeconfig_sha=rc_pin["sha256"],
-                    expected_native_sha=staging["native_core_sha256"])
+                    expected_native_sha=staging["native_core_sha256"], target=inspection.get("target"))
                 # Post-package rechecks must not leave a success standing on drift/STOP.
                 # Re-run the guarded preflight before the guarded snapshot/toolchain
                 # recomputation, and re-verify ALL original base trusted pins (source

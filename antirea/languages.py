@@ -77,7 +77,8 @@ def language_catalog(language: str | None = None) -> dict:
                 "requires": "Reviewed source-build of separated fixed-width integer core files; explicit app sources and exact-output contract in the same planned tree.",
                 "scope": "Compile unchanged ordinary app sources with generated same-name native-backed facades; exclude the original core implementations from the protected compile.",
                 "execution": "Explicit original/protected app startup, declared cases and missing/unset-core controls.",
-                "deployment": "Windows x64 app.exe and protected.dll; pinned Swift runtime DLLs when required.",
+                "deployment": ("Windows x64 app.exe and protected.dll or Apple Silicon app and libprotected.dylib."
+                               if key == "go" else "Windows x64 app.exe, protected.dll and pinned Swift runtime DLLs."),
                 "whole_application_verified": False,
                 "package_manager_hooks_supported": False,
             }
@@ -138,8 +139,15 @@ def language_catalog(language: str | None = None) -> dict:
                 "external_attack_evaluation": "not_evaluated",
             }
     return {"schema_version": 1, "languages": entries,
-            "native_builder_targets": ["x86_64-pc-windows-msvc"],
-            "macos_validation": "not_performed",
+            "native_builder_targets": ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"],
+            "macos_validation": "apple_silicon_samples_only",
+            "macos_scope": {
+                "target": "aarch64-apple-darwin",
+                "qualification": "per_project_required",
+                "swift": "Single @_cdecl fixed-width integer leaf via macos_native.",
+                "packaging": "Ad hoc signed local arm64 executable and optional libprotected.dylib.",
+                "notarized": False,
+            },
             "external_attack_evaluation": "not_evaluated",
             "limitations": [
                 "Experimental LLVM routes support selected functions, not arbitrary application semantics.",
@@ -149,7 +157,7 @@ def language_catalog(language: str | None = None) -> dict:
                 "Java/Kotlin lower a restricted static int/long JVM subset with owned helpers to native VM. Experimental source-integrate substitutes same-name facades for a separated core; ordinary caller bytecode is unchanged. Every project requires fresh functional qualification; arbitrary JARs, build hooks, reflection and Kotlin metadata equivalence remain unsupported.",
                 "JavaScript/TypeScript protect a restricted Number/BigInt/bool subset in a separate JS VM, not native Kagura.",
                 "Opt-in JavaScript/TypeScript mixed mode preserves unselected module code; TS is transpiled to CommonJS, not fully type-checked. Separate mixed scalar contracts authorize entrypoint sampling and the TS mixed scalar validator rejects additional TS siblings. Explicit source-integrate separately accepts a declared application inventory and independently transpiles ordinary TS files; neither route supports arbitrary project hooks or proves whole-app equivalence. Build alone does not authorize execution.",
-                "Go lowers restricted fixed-width integer cores with owned acyclic helpers. Explicit source-integrate connects a separated package-main core to unchanged ordinary app sources; modules, cgo, hooks and whole-application protection remain unsupported.",
+                "Go lowers restricted fixed-width integer cores with owned acyclic helpers. Explicit source-integrate connects a separated package-main core to unchanged ordinary app sources; user-supplied cgo, modules, hooks and whole-application protection remain unsupported. The Mac bridge uses generated cgo.",
                 "Swift normalizes closed scalar LLVM cores with explicit C exports and owned acyclic helpers. Explicit source-integrate connects separated cores using compiler-derived names/argument labels; SwiftPM, checked-overflow core operations and whole-application protection remain unsupported.",
                 "PATH-only discovery below may miss pinned portable Go/Swift/Kotlin compilers and the installed TypeScript parser bundle; source-plan inspects those separately.",
                 "Tool presence is not compiler/IR/ABI compatibility evidence.",

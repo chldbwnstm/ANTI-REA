@@ -5,8 +5,8 @@ Go *source* and reuses the fixed ``bindings`` generator.  It is not a Go compile
 not a whole-language promise, and it preserves no original algorithm.  A protected
 deployment substitutes same-name ``package main`` facade declarations that forward
 each selected public root to the packaged protected native core, which is loaded
-by the generated ``bindings`` Windows/amd64 ``syscall`` bridge from the absolute
-local-drive path in ``ANTIREA_NATIVE_CORE``.  The ordinary application source is
+from the absolute path in ``ANTIREA_NATIVE_CORE`` by the generated Windows x64
+syscall bridge or the Apple Silicon cgo bridge.  The ordinary application source is
 preserved unchanged and keeps calling the same package-local identities.
 
 Boundaries (see ``.runs/phase22-root/brief.md`` and AGENTS.md):
@@ -16,9 +16,9 @@ Boundaries (see ``.runs/phase22-root/brief.md`` and AGENTS.md):
     except its selected public roots.  A missing helper/constant reference in the
     ordinary app fails compilation; there is never a silent fallback.
   * Generation reuses the fixed ``bindings.generate_bindings`` pure generator in a
-    private subdirectory; only the trusted Go compile inputs are exposed in the
-    manifest.  ``bindings.py`` is not edited here.  No user-controlled flags,
-    import directories, module graph, cgo or build hooks are produced.
+    private subdirectory. The Mac build stages the pinned C bridge and header.
+    User-controlled flags, import directories, module graphs and build hooks
+    are unsupported.
   * The original core source is read ONLY indirectly as hash-pinned producer
     metadata: a lexical reserved-path guard, a no-links resolve and exact SHA-256
     matches against ``producer['frontend_artifact_hashes']`` for every metadata
@@ -85,11 +85,11 @@ GENERATION_LIMITATIONS = [
     "A missing helper/constant reference in the ordinary application fails compilation; "
     "there is no silent fallback and no original-core source enters the protected compile.",
     "The native core is loaded once, on the first protected call, by the generated bindings "
-    "Windows/amd64 syscall bridge from the absolute local-drive path in ANTIREA_NATIVE_CORE; "
+    "platform bindings bridge from the absolute path in ANTIREA_NATIVE_CORE; "
     "a missing/empty variable or any loader error fails closed (panic), with no ambient search.",
     "Generation does not compile, execute, download or publish; actual toolchain, load and "
     "behavior results belong to separate harnessed verification, not inferred from source.",
-    "Windows x64, package main, no cgo and no modules, matching the pinned native builder.",
+    "Package main without modules. Windows x64 uses syscall. Apple Silicon uses a generated cgo bridge.",
 ]
 
 __all__ = ["GoAppFacadeError", "generate_facade", "ENV_CORE"]
@@ -299,7 +299,7 @@ BUILD_TAG = "//go:build windows && amd64"
 
 
 def _repackage_bridge(text):
-    """Return the generated Windows/amd64 bindings bridge, repackaged to main.
+    """Return the generated bindings bridge, repackaged to main.
 
     Only the package clause of GENERATED source is renamed; nothing else is
     rewritten.  The original app/core source is never touched by this module."""
@@ -311,9 +311,9 @@ def _repackage_bridge(text):
     return repackaged
 
 
-def _facade_source(roots):
+def _facade_source(roots, *, mac=False):
     lines = [
-        BUILD_TAG,
+        "//go:build darwin && arm64" if mac else BUILD_TAG,
         "",
         "// Generated ANTI-REA Go application facade.",
         "//",
@@ -329,8 +329,8 @@ def _facade_source(roots):
         '\t"sync"',
         ")",
         "",
-        "// ANTIREA_NATIVE_CORE must hold the absolute local-drive path of the protected",
-        "// native core DLL. It is read once, on the first protected call.",
+        "// ANTIREA_NATIVE_CORE must hold the absolute path of the protected",
+        "// native library. It is read once, on the first protected call.",
         'const antireaNativeCoreEnv = "%s"' % ENV_CORE,
         "",
         "var (",
@@ -347,7 +347,7 @@ def _facade_source(roots):
         "\tantireaCoreOnce.Do(func() {",
         "\t\tpath := os.Getenv(antireaNativeCoreEnv)",
         '\t\tif path == "" {',
-        '\t\t\tantireaCoreErr = fmt.Errorf("%s must be set to an absolute local-drive path", antireaNativeCoreEnv)',
+        '\t\t\tantireaCoreErr = fmt.Errorf("%s must be set to an absolute path", antireaNativeCoreEnv)',
         "\t\t\treturn",
         "\t\t}",
         "\t\tantireaCoreInstance, antireaCoreErr = Load(path)",
@@ -411,14 +411,20 @@ def generate_facade(producer: dict, output_dir: Path) -> dict:
     contract = plan["contract"]
     roots = plan["roots"]
 
-    facade_source = _facade_source(roots)  # fails fast on any generation surprise
+    mac = producer["project"].get("target") == native_build.MAC_TARGET
+    facade_source = _facade_source(roots, mac=mac)  # fails fast on any generation surprise
 
     # All preflight passed: write the private bindings bundle, then the two
     # compiled Go facade sources, then the manifest.
     bindings_dir = directory / "_bindings"
     bindings.generate_bindings(contract, bindings_dir)
 
-    bridge_src = (bindings_dir / "go" / "native_core_windows_amd64.go").read_text(encoding="utf-8")
+    bridge = "native_core.go" if mac else "native_core_windows_amd64.go"
+    bridge_src = (bindings_dir / "go" / bridge).read_text(encoding="utf-8")
+    if mac:
+        # Go's explicit file list compiles only .go files. Include the pinned C
+        # implementation in this single cgo preamble, beside the staged header.
+        bridge_src = bridge_src.replace('#cgo CFLAGS: -I${SRCDIR}/../common', '#include "antirea_bridge.c"')
     bridge_main = _repackage_bridge(bridge_src)
 
     go_dir = directory / "go"
@@ -443,8 +449,8 @@ def generate_facade(producer: dict, output_dir: Path) -> dict:
         "language": "go",
         "files": files,
         "compile_sources": [bridge_rel, facade_rel],
-        "c_sources": [],
-        "include_dirs": [],
+        "c_sources": ["_bindings/common/antirea_bridge.c"] if mac else [],
+        "include_dirs": ["_bindings/common"] if mac else [],
         "source_roots": [
             {"source_name": r["source_name"], "export": r["export"],
              "return_type": r["return_type"], "parameters": r["parameters"],

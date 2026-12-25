@@ -44,7 +44,7 @@ import os
 from pathlib import Path
 import stat
 
-from .process import run_logged
+from .process import run_logged, worker_cleanup_verified as _cleanup_ok
 from .python_frontend import _no_links as _frontend_no_links, _pairs
 
 # Resolve the owned helper and this module relative to the package so the pins do
@@ -253,20 +253,6 @@ def _validate_ok_reply(reply):
 def _pin_snapshot(source_path, node_path, ts_path):
     return {"source": _hash(source_path), "node": _hash(node_path), "typescript": _hash(ts_path),
             "helper": _hash(_HELPER), "module": _hash(_MODULE)}
-
-
-def _cleanup_ok(process):
-    """Require verified owned process-tree cleanup before a reference may be trusted.
-
-    On Windows the helper itself (not only the caller) refuses ``reference_created``
-    unless run_logged confirmed an empty, closed, kill-on-close Job for the child.
-    """
-    if os.name != "nt":
-        return True
-    cleanup = process.get("cleanup") or {}
-    return (cleanup.get("job_assigned") is True and cleanup.get("parent_exit_confirmed") is True
-            and cleanup.get("job_handle_closed") is True and cleanup.get("active_after") == 0
-            and cleanup.get("status") == "assigned_job_empty")
 
 
 def build_reference(source_path, output_dir, *, workspace_root, toolchain_files,

@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "swift-leaf",
+  "language": "swift",
+  "target": "aarch64-apple-darwin",
+  "sources": ["leaf.swift"],
+  "functions": ["swift_invoice"]
+}

@@ -30,7 +30,7 @@ import sys
 import time
 
 from .native_validate import _artifact_path, _hash, _save
-from .process import run_logged
+from .process import run_logged, worker_cleanup_verified
 from .protectors import _json, _no_links, _read
 from .script_validation_evidence import compare_repeated_observations
 from . import python_validate as pv
@@ -646,9 +646,7 @@ def validate_build(report_path, contract_path, output_dir, *, workspace_root, ex
                 elif process.get("timed_out"):
                     result["status"] = "timed_out"
                 raise ValueError(arm + " mixed application worker failed, timed out or was cancelled")
-            cleanup = process.get("cleanup", {})
-            if os.name == "nt" and not (cleanup.get("job_assigned") and cleanup.get("active_after") == 0
-                                        and cleanup.get("parent_exit_confirmed") and cleanup.get("job_handle_closed")):
+            if not worker_cleanup_verified(process):
                 raise ValueError("worker cleanup could not be verified")
             replies[arm] = _json(_read(request_path.with_suffix(".reply.json"), 64 * 1024 * 1024))
 

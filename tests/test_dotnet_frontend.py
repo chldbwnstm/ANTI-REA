@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from antirea.dotnet_frontend import (DotnetFrontendError, analyze_method, decode_il, emit_method,
+from antirea.dotnet_frontend import (DotnetFrontendError, _runtime_files, analyze_method, decode_il, emit_method,
                                      inspect_project, build_project, reference_cases)
 
 
@@ -155,9 +155,32 @@ class ProjectAndReferenceTests(unittest.TestCase):
             self.assertEqual(result["functions"], ["exported"])
             self.assertEqual(result["methods"][0]["name"], "F")
             self.assertEqual(len(result["input_hashes"]), 2)
+            self.assertEqual(result["target"], "x86_64-pc-windows-msvc")
+
+    def test_apple_silicon_target_requires_a_matching_host(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("antirea.dotnet_frontend._compiler") as compiler, \
+                patch("antirea.dotnet_frontend.sys.platform", "linux"):
+            path = self.project(Path(tmp), target="aarch64-apple-darwin")
+            with self.assertRaisesRegex(DotnetFrontendError, "Apple Silicon"):
+                inspect_project(path)
+            compiler.assert_not_called()
+
+    def test_macos_clr_snapshot_covers_runtime_and_host_libraries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "shared/Microsoft.NETCore.App/10.0.0"
+            host = Path(tmp) / "host/fxr/10.0.0/libhostfxr.dylib"
+            files = [runtime / "System.dll", runtime / "libcoreclr.dylib", host]
+            for file in files:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            with patch("antirea.dotnet_frontend.sys.platform", "darwin"):
+                self.assertEqual(_runtime_files(runtime), files)
+            with patch("antirea.dotnet_frontend.sys.platform", "win32"):
+                self.assertEqual(_runtime_files(runtime), [files[0]])
 
     def test_unknown_project_fields_and_external_sources_rejected(self):
         for update in ({"hooks": ["cmd"]}, {"sources": ["../Core.cs"]}, {"sources": ["Other.dll"]},
+                       {"target": "x86_64-apple-darwin"}, {"target": False},
                        {"methods": [{"type": "Core", "name": "F", "export": "antirea_private"}]}):
             with self.subTest(update=update), tempfile.TemporaryDirectory() as tmp:
                 path = self.project(Path(tmp), **update)

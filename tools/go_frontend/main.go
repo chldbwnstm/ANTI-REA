@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -141,7 +142,7 @@ func analyze(paths []string) node {
 		files = append(files, f)
 	}
 	info := &types.Info{Types:map[ast.Expr]types.TypeAndValue{}, Defs:map[*ast.Ident]types.Object{}, Uses:map[*ast.Ident]types.Object{}}
-	conf := types.Config{Sizes:types.SizesFor("gc", "amd64")}
+	conf := types.Config{Sizes:types.SizesFor("gc", runtime.GOARCH)}
 	pkg, err := conf.Check("antirea_owned", fset, files, info); if err != nil { fail("typecheck: %v", err) }
 	methods := []node{}
 	for _, file := range files { for _, d := range file.Decls {

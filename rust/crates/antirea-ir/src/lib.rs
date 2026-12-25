@@ -935,19 +935,6 @@ pub fn eval_instructions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-
-    fn repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf()
-    }
 
     #[test]
     fn test_sha256_known_vector() {
@@ -963,27 +950,64 @@ mod tests {
 
     #[test]
     fn test_parse_and_eval_protected_ir() {
-        let root = repo_root();
         let table = default_opcode_table();
-        assert_eq!(table.get(&0x00).map(|s| s.as_str()), Some("OP_PUSH_IMM8"));
-        assert_eq!(table.get(&0x44).map(|s| s.as_str()), Some("OP_RET"));
+        let prevm = include_str!("../../../fixtures/ledger.prevm.ll");
+        let parsed = parse_llvm_vm_ir(prevm, &table).unwrap();
+        assert_eq!(
+            sha256_hex(&parsed.raw_bytecode),
+            "4c5fb58ef77e248c06a859bef1dbe47b5b7b08e9c9d39b8dd7380faee79aee36"
+        );
+        // Reference outputs from the C++ ledger with the public header and eight rounds.
+        check_ledger(
+            parsed,
+            prevm,
+            include_str!("../../../fixtures/ledger.before.ll"),
+            (1838, 953364528142620071, 804),
+            &[
+                (0, 0, 6503762871697955815),
+                (1, 2, 8208714201310112652),
+                (u32::MAX, u32::MAX, 12852333794707808115),
+                (2, 0, 11616796780886669064),
+                (7, 1, 18142248995727140727),
+            ],
+        );
 
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.after.ll"),
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&ir_text, &table).unwrap();
-        assert_eq!(parsed.raw_bytecode.len(), 1509);
-        assert_eq!(parsed.key, 321283777623652707u64);
-        assert_eq!(parsed.instructions.len(), 596);
+        // Retain the independent historical test vectors when that private build exists.
+        let historical = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.runs/20261018T053820Z-fc74cc/defender/protected");
+        if historical.is_dir() {
+            let read = |name| std::fs::read_to_string(historical.join(name)).unwrap();
+            check_ledger(
+                parse_llvm_vm_ir(&read("core.after.ll"), &table).unwrap(),
+                &read("core.prevm.ll"),
+                &read("core.before.ll"),
+                (1509, 321283777623652707, 596),
+                &[
+                    (0, 0, 9036915729725471529),
+                    (1, 2, 388144475430603460),
+                    (u32::MAX, u32::MAX, 607737609289141910),
+                    (2, 0, 916858759518071934),
+                    (7, 1, 4698353107079032669),
+                ],
+            );
+        }
+    }
+
+    fn check_ledger(
+        parsed: ParsedVmIr,
+        prevm_ir: &str,
+        before_ir: &str,
+        (bytes, key, count): (usize, u64, usize),
+        cases: &[(u32, u32, u64)],
+    ) {
+        let table = default_opcode_table();
+        assert_eq!(parsed.raw_bytecode.len(), bytes);
+        assert_eq!(parsed.key, key);
+        assert_eq!(parsed.instructions.len(), count);
         assert!(parsed.fused.len() < parsed.instructions.len());
 
-        let prevm_ir = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
         let lowered_prevm = lower_llvm_module_functions(
-            &prevm_ir,
+            prevm_ir,
             &["antirea_score".to_string()],
             0x414E_5449_5245_4156,
         )
@@ -991,24 +1015,13 @@ mod tests {
         assert!(lowered_prevm.contains("@antirea_vm_bc_"));
         assert!(lowered_prevm.contains("@antirea_vm_execute("));
         let parsed_prevm = parse_llvm_vm_ir(&lowered_prevm, &table).unwrap();
-        assert_eq!(parsed_prevm.raw_bytecode.len(), 1509);
-        assert_eq!(parsed_prevm.instructions.len(), 596);
+        assert_eq!(parsed_prevm.raw_bytecode.len(), bytes);
+        assert_eq!(parsed_prevm.instructions.len(), count);
         assert_eq!(parsed_prevm.instructions, parsed.instructions);
         assert_eq!(parsed_prevm.fused, parsed.fused);
 
-        let before_ir = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.before.ll"),
-        )
-        .unwrap();
-        let parsed_before = parse_llvm_vm_ir(&before_ir, &table).unwrap();
-
-        for &(x, y, expected) in &[
-            (0u32, 0u32, 9036915729725471529u64),
-            (1u32, 2u32, 388144475430603460u64),
-            (4294967295u32, 4294967295u32, 607737609289141910u64),
-            (2u32, 0u32, 916858759518071934u64),
-            (7u32, 1u32, 4698353107079032669u64),
-        ] {
+        let parsed_before = parse_llvm_vm_ir(before_ir, &table).unwrap();
+        for &(x, y, expected) in cases {
             let v_stock = eval_instructions(&parsed.instructions, x, y).unwrap();
             let v_fused = eval_instructions(&parsed.fused, x, y).unwrap();
             let v_prevm = eval_instructions(&parsed_prevm.fused, x, y).unwrap();

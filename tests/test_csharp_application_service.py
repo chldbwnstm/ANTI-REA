@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -48,7 +49,7 @@ if str(ROOT) not in sys.path:
 
 from antirea import csharp_application as ca  # REQUIRED production module: no skip gate.
 from antirea.csharp_application import CSharpApplicationError
-from antirea.process import run_logged
+from antirea.process import posix_receipt_clean, run_logged
 from antirea.projects import ProjectService
 
 REAL_STOP = ROOT / ".runs" / "defense-loop" / "STOP"
@@ -56,6 +57,7 @@ RUN_ROOT = ROOT / ".runs" / "orca-wave6-csharp-public-tests"
 SAMPLE_CSHARP_APP = ROOT / "samples" / "multilang" / "csharp_application"
 
 _HAS_DOTNET = shutil.which("dotnet") is not None
+_MAC_ARM64 = sys.platform == "darwin" and os.uname().machine == "arm64"
 _OPT_IN = os.environ.get("ANTIREA_RUN_CSHARP_APP_E2E") == "1"
 _requires_e2e = unittest.skipUnless(
     _OPT_IN and _HAS_DOTNET and SAMPLE_CSHARP_APP.is_dir(),
@@ -89,6 +91,13 @@ def _ensure_bootstrap() -> Path:
 def _allowlisted_env(priv_tmp: Path, priv_home: Path) -> dict:
     """Explicit allow-listed literals ONLY -- never an ``os.environ`` copy."""
     py_dir = str(Path(sys.executable).parent)
+    if os.name == "posix":
+        paths = [Path(tool).parent for name in ("dotnet", "cargo", "rustc")
+                 if (tool := shutil.which(name)) and Path(tool).is_absolute()]
+        return {"PATH": os.pathsep.join([py_dir, *map(str, paths), "/usr/bin", "/bin"]),
+                "TMPDIR": str(priv_tmp), "HOME": str(priv_home),
+                "DOTNET_CLI_HOME": str(priv_home), "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+                "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_NOLOGO": "1"}
     return {
         "SystemRoot": _SYSROOT, "windir": _SYSROOT, "SystemDrive": "C:",
         "PATH": os.pathsep.join([py_dir, _DOTNET_DIR, _SYSROOT + r"\System32", _SYSROOT]),
@@ -155,6 +164,8 @@ class _WrapperAsserts(unittest.TestCase):
             self.assertEqual(cleanup.get("active_after"), 0, cleanup)
             self.assertTrue(cleanup.get("job_handle_closed"), cleanup)
             self.assertEqual(cleanup.get("status"), "assigned_job_empty", cleanup)
+        else:
+            self.assertTrue(posix_receipt_clean(proc), cleanup)
         self.assertTrue(Path(proc["stdout"]).is_file())
         self.assertTrue(Path(proc["stderr"]).is_file())
         self.assertTrue(Path(proc["stdout"]).with_name(
@@ -292,7 +303,8 @@ def _clean_cleanup(pid):
         return {"method": "windows_job", "job_assigned": True, "active_after": 0,
                 "status": "assigned_job_empty", "job_handle_closed": True,
                 "parent_exit_confirmed": True, "parent_pid": pid}
-    return {"method": "posix_session", "status": "reaped", "parent_exit_confirmed": True, "parent_pid": pid}
+    return {"method": "posix_process_group", "status": "group_absent",
+            "parent_exit_confirmed": True, "parent_pid": pid}
 
 
 def _case_obs(i, case):
@@ -343,7 +355,7 @@ def _write_child(logs, label, argv, obs, *, pid=4242):
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     return {"label": label, "argv": argv, "returncode": obs["rc"], "pid": pid, "timed_out": False,
             "cancelled": False, "seconds": 0.11, "cleanup": cleanup, "cleanup_status": cleanup["status"],
-            "job_handle_closed": cleanup["job_handle_closed"], "parent_exit_confirmed": True,
+            "job_handle_closed": cleanup.get("job_handle_closed"), "parent_exit_confirmed": True,
             "clean_completion": True, "receipt_path": str(receipt_path),
             "stdout": str(stdout_log), "stderr": str(stderr_log)}
 
@@ -630,6 +642,25 @@ class ContractValidationUnitTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class GuardHelperUnitTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX .NET child environment")
+    def test_macos_child_environment_and_example_are_explicit(self):
+        from antirea.csharp_app_integration import _clean_env
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, {"ANTIREA_NATIVE_CORE": "ambient", "DOTNET_STARTUP_HOOKS": "ambient"}):
+            root = Path(tmp)
+            env = _clean_env(root, {"dotnet": "/trusted/dotnet"})
+            self.assertNotIn("ANTIREA_NATIVE_CORE", env)
+            self.assertNotIn("DOTNET_STARTUP_HOOKS", env)
+            self.assertEqual(env["HOME"], str(root / "_home"))
+            self.assertEqual(env["TMPDIR"], str(root / "_tmp"))
+            deploy = root / "app's folder"
+            bundle = {"native_core": "core.dylib", "managed_dll": "App.dll"}
+            args = ["two words", "a'b"]
+            lines = ca._launch_instructions(deploy, bundle, [{"kind": "value", "args": args}])
+            self.assertEqual(shlex.split(lines[1]),
+                             ["ANTIREA_NATIVE_CORE=" + str(deploy / "core.dylib"),
+                              "dotnet", "exec", str(deploy / "App.dll"), *args])
+
     def test_safe_direct_name_accepts_plain_file(self):
         self.assertEqual(ca._safe_direct_name("Ops.cs", "src"), "Ops.cs")
 
@@ -681,17 +712,29 @@ class ChildIssueClassifierUnitTests(unittest.TestCase):
     def test_expected_nonzero_commands_are_not_infrastructure_failures(self):
         # A nonzero returncode that is an expected exception/control outcome is NOT
         # an infrastructure failure (the comparison + route proofs account for it).
+        cleanup = _clean_cleanup(42)
         report = {"comparison": {"status": "producer_bound_integration_passed",
                                  "all_match": True, "env_ok": True, "il_evidence_ok": True,
                                  "route_proof_ok": True, "integrity_verified_before_and_after": True,
                                  "expectations_ok": True,
                                  "commands": [{"label": "usage", "returncode": 2, "timed_out": False,
-                                               "cancelled": False, "cleanup_status": "assigned_job_empty",
-                                               "job_handle_closed": True}]}}
+                                               "cancelled": False, "pid": 42, "cleanup": cleanup,
+                                               "cleanup_status": cleanup["status"],
+                                               "job_handle_closed": cleanup.get("job_handle_closed")}]}}
         issues = ca._classify_child_issues(report)
         self.assertEqual(issues["child_infrastructure_failures"], [])
         self.assertEqual(issues["child_cancellations"], [])
         self.assertIs(issues["comparison_mismatch"], False)
+
+    def test_both_verifiers_reject_partial_cleanup(self):
+        from antirea.csharp_app_integration import _clean_completion
+        process = {"pid": 42, "returncode": 2, "timed_out": False, "cancelled": False,
+                   "cleanup": _clean_cleanup(42)}
+        for check in (ca._receipt_infra_clean, _clean_completion):
+            self.assertTrue(check(process))
+            for invalid in ({"parent_pid": 43}, {"status": "group_kill_requested"},
+                            {"parent_exit_confirmed": False}, {"method": "unverified"}):
+                self.assertFalse(check({**process, "cleanup": {**process["cleanup"], **invalid}}))
 
     def test_timeout_and_cancel_are_infrastructure_failures(self):
         report = {"comparison": {"status": "producer_bound_integration_passed",
@@ -1299,14 +1342,21 @@ class IntegrateEngineBoundaryTests(_TmpWs):
 class IntegrateInstalledToolchainTests(_WrapperAsserts):
     @classmethod
     def setUpClass(cls):
-        cls._td = tempfile.TemporaryDirectory()
-        cls.ws = Path(cls._td.name)
-        cls.pkg = cls.ws / "pkg"
-        _copy_tree_into(SAMPLE_CSHARP_APP, cls.pkg)
-        cls.config = cls.ws / "protectors.local.json"
+        if _MAC_ARM64:
+            RUN_ROOT.mkdir(parents=True, exist_ok=True)
+        cls._td = tempfile.TemporaryDirectory(dir=RUN_ROOT if _MAC_ARM64 else None)
+        # The macOS service pins the in-package service modules alongside the
+        # original project. Use their common workspace and append-only jobs.
+        cls.ws = ROOT if _MAC_ARM64 else Path(cls._td.name)
+        cls.pkg = SAMPLE_CSHARP_APP if _MAC_ARM64 else cls.ws / "pkg"
+        if not _MAC_ARM64:
+            _copy_tree_into(SAMPLE_CSHARP_APP, cls.pkg)
+        cls.config = Path(cls._td.name) / "protectors.local.json"
         cls.config.write_text(json.dumps(
             {"schema_version": 1, "workspace_root": str(cls.ws), "providers": {}}) + "\n",
             encoding="utf-8")
+        if _MAC_ARM64:
+            return
         # Provision the defender's own native toolchain manifest into this private
         # workspace. Its tool paths are absolute (the real repo .tools), so the
         # source-build resolves the installed clang/LLVM/Kagura runtime while all
@@ -1327,11 +1377,13 @@ class IntegrateInstalledToolchainTests(_WrapperAsserts):
         return proc, json.loads(Path(proc["stdout"]).read_text(encoding="utf-8")), out
 
     def test_cli_source_integrate_end_to_end(self):
-        _, plan, _ = self._cli("e2e-plan", "source-plan", "--project", str(self.pkg / "project.json"))
+        manifest = "project-macos.json" if _MAC_ARM64 else "project.json"
+        _, plan, _ = self._cli("e2e-plan", "source-plan", "--project", str(self.pkg / manifest))
         self.assertEqual(plan.get("status"), "planned", plan)
         _, built, _ = self._cli("e2e-build", "source-build",
-                                "--plan-id", plan["plan_id"], "--fingerprint", plan["fingerprint"])
-        if built.get("status") != "artifact_created_unvalidated":
+                                "--plan-id", plan["plan_id"], "--fingerprint", plan["fingerprint"],
+                                timeout=720 if _MAC_ARM64 else 420)
+        if not _MAC_ARM64 and built.get("status") != "artifact_created_unvalidated":
             # The native dotnet_il_native link needs the full MSVC/VS developer
             # environment, which the OUTER wrapper's clean allow-listed env
             # deliberately omits. The authoritative fresh native build + end-to-end
@@ -1348,8 +1400,14 @@ class IntegrateInstalledToolchainTests(_WrapperAsserts):
         self.assertEqual(integrated.get("status"), _SUCCESS_STATUS, integrated)
         self.assertEqual(integrated.get("plan_id"), plan["plan_id"], integrated)
         self.assertIs(integrated.get("fresh_protected_native_build"), False, integrated)
+        self.assertTrue(integrated["child_evidence_authentic"])
+        self.assertTrue(integrated["original_inputs_unchanged"])
+        self.assertEqual(integrated["total_cases"], 10)
         bundle = integrated.get("deployment_bundle")
         self.assertIsInstance(bundle, dict, integrated)
+        if _MAC_ARM64:
+            self.assertEqual({f["relative_path"] for f in bundle["files"]},
+                             {"sampleops.dll", "sampleops.runtimeconfig.json", "antirea_contract.dylib"})
         for entry in bundle["files"]:
             self.assertEqual(set(entry) >= {"relative_path", "sha256", "bytes"}, True, entry)
         (out / "integrate-summary.json").write_text(json.dumps(

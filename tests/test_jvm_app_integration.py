@@ -406,6 +406,35 @@ class PublicSurfaceTests(unittest.TestCase):
 # (B) Reserved/received guards, bounded reads (pure, synthetic paths).
 # =========================================================================== #
 class GuardTests(unittest.TestCase):
+    def test_macos_jni_headers_and_private_environment(self):
+        with _tmp() as d:
+            out = Path(d)
+            jdk = out / "jdk"
+            (jdk / "include/darwin").mkdir(parents=True)
+            (jdk / "include/jni.h").write_bytes(b"jni")
+            (jdk / "include/darwin/jni_md.h").write_bytes(b"darwin")
+            compiler = {"java": str(jdk / "bin/java"), "jdk_root": str(jdk)}
+            headers = m._jni_headers(compiler, mac=True)
+            self.assertEqual(headers["headers"]["jni_md.h"]["sha256"], _sha(b"darwin"))
+            with self.assertRaises(m.JvmIntegrateError):
+                m._jni_headers(compiler)
+            with mock.patch.dict(os.environ, {"JAVA_TOOL_OPTIONS": "inherited", "SDKROOT": "other"}):
+                env = m._clean_jvm_env(out, compiler, mac=True)
+            self.assertEqual(env["HOME"], str(out / "_home"))
+            self.assertEqual(env["TMPDIR"], str(out / "_tmp"))
+            self.assertNotIn("SDKROOT", env)
+            self.assertNotIn("JAVA_TOOL_OPTIONS", env)
+
+    def test_receipt_must_match_the_planned_platform(self):
+        raw = {"pid": 41, "returncode": 1, "timed_out": False, "cancelled": False,
+               "cleanup": {"method": "posix_process_group", "parent_pid": 41,
+                           "parent_exit_confirmed": True, "status": "group_absent"}}
+        self.assertTrue(m._strict_receipt_clean(raw, mac=True))
+        self.assertFalse(m._strict_receipt_clean(raw))
+        self.assertFalse(m._strict_receipt_clean({**raw, "cleanup": _strict_cleanup(41)}, mac=True))
+        raw["cleanup"]["status"] = "group_kill_requested"
+        self.assertFalse(m._strict_receipt_clean(raw, mac=True))
+
     def test_reserved_components_rejected_lexically(self):
         for bad in ("env.setting", "linkrepro", "rea-analysis-reports", "attackerfolder", "defense-loop"):
             with self.assertRaises(m.JvmIntegrateError):
@@ -420,11 +449,11 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(m.JvmIntegrateError):
             m._normalize_trusted_inputs([{"path": "rel/not/abs", "sha256": "0" * 64}])
         with self.assertRaises(m.JvmIntegrateError):
-            m._normalize_trusted_inputs([{"path": "C:\\ws\\a", "sha256": "nothex"}])
+            m._normalize_trusted_inputs([{"path": str(OUT_BASE / "a"), "sha256": "nothex"}])
         with self.assertRaises(m.JvmIntegrateError):
-            m._normalize_trusted_inputs([{"path": "C:\\ws\\env.setting", "sha256": "0" * 64}])
+            m._normalize_trusted_inputs([{"path": str(OUT_BASE / "env.setting"), "sha256": "0" * 64}])
         self.assertEqual(m._normalize_trusted_inputs(None), [])
-        ok = m._normalize_trusted_inputs([{"path": "C:\\ws\\a", "sha256": "0" * 64, "role": "plan"}])
+        ok = m._normalize_trusted_inputs([{"path": str(OUT_BASE / "a"), "sha256": "0" * 64, "role": "plan"}])
         self.assertEqual(ok[0]["role"], "plan")
 
 

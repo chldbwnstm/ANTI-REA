@@ -1,5 +1,6 @@
 """Swift source route unit tests; native parser availability is explicit."""
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import tempfile
 import unittest
@@ -252,7 +253,9 @@ class ArtifactPathSerializationTests(unittest.TestCase):
                 (output / "frontend/contract.json").write_bytes(b'{"fixture":true}\n')
                 raise SwiftFrontendError("intentional mock before compiler")
 
-            with patch("antirea.swift_frontend.inspect_project", return_value=project), \
+            # Model the Windows frontend locally without changing pathlib's host.
+            with patch("antirea.swift_frontend.os", SimpleNamespace(name="nt", environ={})), \
+                    patch("antirea.swift_frontend.inspect_project", return_value=project), \
                     patch("antirea.swift_frontend.native_build._toolchain",
                           side_effect=stop_before_compiler), \
                     patch("antirea.swift_frontend.run_logged") as run:

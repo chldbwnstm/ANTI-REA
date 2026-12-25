@@ -69,16 +69,28 @@ def clean_node_environment():
 def discover_toolchain():
     """Locate existing tools only; no npm execution/download or package hooks."""
     node_value = shutil.which("node")
-    candidates = []
-    user = Path.home()
-    candidates.extend([user / "AppData/Roaming/npm/node_modules/typescript/lib/typescript.js",
-                       user / "AppData/Local/Programs/cursor/resources/app/extensions/node_modules/typescript/lib/typescript.js"])
-    vscode = user / "AppData/Local/Programs/Microsoft VS Code"
-    if vscode.is_dir():
-        candidates.extend(sorted(vscode.glob("*/resources/app/extensions/node_modules/typescript/lib/typescript.js")))
-        candidates.append(vscode / "resources/app/extensions/node_modules/typescript/lib/typescript.js")
-    candidates.extend([Path("C:/Program Files/Microsoft VS Code/resources/app/extensions/node_modules/typescript/lib/typescript.js"),
-                       Path("C:/Program Files/nodejs/node_modules/typescript/lib/typescript.js")])
+    bundle = "node_modules/typescript/lib/typescript.js"
+    if "ANTIREA_TYPESCRIPT_JS" in os.environ:
+        compiler = Path(os.environ["ANTIREA_TYPESCRIPT_JS"])
+        if not compiler.is_absolute() or compiler.name != "typescript.js":
+            raise JavaScriptFrontendError("ANTIREA_TYPESCRIPT_JS must be an absolute path to typescript.js")
+        candidates = [compiler]
+    elif os.name == "nt":
+        user = Path.home()
+        candidates = [user / "AppData/Roaming/npm" / bundle,
+                      user / "AppData/Local/Programs/cursor/resources/app/extensions" / bundle]
+        vscode = user / "AppData/Local/Programs/Microsoft VS Code"
+        if vscode.is_dir():
+            candidates.extend(sorted(vscode.glob("*/resources/app/extensions/" + bundle)))
+            candidates.append(vscode / "resources/app/extensions" / bundle)
+        candidates.extend([Path("C:/Program Files/Microsoft VS Code/resources/app/extensions") / bundle,
+                           Path("C:/Program Files/nodejs") / bundle])
+    else:
+        # npm's global prefix and a private installation alongside the trusted engine.
+        # Never probe node_modules relative to the input project or working directory.
+        candidates = [TOOLS.parents[1] / ".tools" / bundle]
+        if node_value and Path(node_value).is_absolute():
+            candidates.append(Path(node_value).parent.parent / "lib" / bundle)
     compiler = next((path for path in candidates if path.is_file()), None)
     if not node_value or compiler is None:
         raise JavaScriptFrontendError("Existing Node and TypeScript compiler library are required; no automatic installation")

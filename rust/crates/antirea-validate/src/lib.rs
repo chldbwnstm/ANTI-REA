@@ -296,6 +296,8 @@ pub fn build_and_validate_candidate(
             "--manifest-path",
             cargo_manifest.to_str().unwrap(),
         ])
+        .arg("--target-dir")
+        .arg(output_dir.join("rust-runtime/target"))
         .status()
         .map_err(|e| format!("Failed to run cargo build: {e}"))?;
     if !cargo_status.success() {
@@ -682,6 +684,8 @@ pub fn compile_multilang_rust_runtime_for_target(
         "--manifest-path",
         cargo_manifest.to_str().unwrap(),
     ]);
+    // Each generated crate has the same name. Keep its artifacts local to this run.
+    cmd.arg("--target-dir").arg(crate_dir.join("target"));
     let target_clean = target.map(|t| t.trim()).filter(|t| !t.is_empty());
     if let Some(triple) = target_clean {
         cmd.args(["--target", triple]);

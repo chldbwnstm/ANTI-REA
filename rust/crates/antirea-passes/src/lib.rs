@@ -4051,18 +4051,16 @@ mod tests {
     use super::*;
     use antirea_ir::parse_llvm_vm_ir;
     use std::collections::BTreeSet;
-    use std::fs;
-    use std::path::PathBuf;
 
-    fn repo_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf()
+    fn ledger_fixture() -> (String, antirea_ir::ParsedVmIr) {
+        let lowered = antirea_ir::lower_llvm_module_functions(
+            include_str!("../../../fixtures/ledger.prevm.ll"),
+            &["antirea_score".to_string()],
+            0x414E_5449_5245_4156,
+        )
+        .unwrap();
+        let parsed = parse_llvm_vm_ir(&lowered, &antirea_ir::default_opcode_table()).unwrap();
+        (lowered, parsed)
     }
 
     #[test]
@@ -4109,19 +4107,7 @@ mod tests {
 
     #[test]
     fn test_generate_rust_defense_v12_counter_m1_to_m5() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
 
         let art = generate_rust_defense(&lowered, &parsed, 131220261031).unwrap();
         assert!(
@@ -4206,19 +4192,7 @@ mod tests {
 
     #[test]
     fn test_v14_encrypted_sbox_vault_and_3share_header_inlining() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
         let art = generate_rust_defense(&lowered, &parsed, 141420261102).unwrap();
 
         // 1. Parse ANTIREA_SBOX bytes from generated source and verify they are encrypted at rest
@@ -4261,19 +4235,7 @@ mod tests {
 
     #[test]
     fn test_v16_polymorphic_packing_ascii_sanitizer_ratchet_and_clusters() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
 
         let mut seen_cluster_counts = BTreeSet::new();
         for s in 0..8u64 {
@@ -4335,19 +4297,7 @@ mod tests {
 
     #[test]
     fn test_v17_polymorphic_rotations_variable_rdata_encrypted_router_and_bridges() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
 
         let mut seen_rpool_lens = BTreeSet::new();
         let mut seen_arena_lens = BTreeSet::new();
@@ -4403,19 +4353,7 @@ mod tests {
 
     #[test]
     fn test_v18_caller_scrubbing_galois_lfsr_and_locality() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
 
         let mut seen_taps9 = BTreeSet::new();
         let mut seen_taps8 = BTreeSet::new();
@@ -4484,19 +4422,7 @@ mod tests {
 
     #[test]
     fn test_v19_nonlinear_route_mask_polymorphic_simd_and_hdr_route_blinding() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
 
         let mut seen_fe_shifts = BTreeSet::new();
         let mut seen_hr_blinds = BTreeSet::new();
@@ -4553,19 +4479,7 @@ mod tests {
 
     #[test]
     fn test_v20_zero_srli_si128_cross_arch_polyfill_and_vault_ratchet() {
-        let root = repo_root();
-        let table = antirea_ir::default_opcode_table();
-        let ir_text = fs::read_to_string(
-            root.join(".runs/20261018T053820Z-fc74cc/defender/protected/core.prevm.ll"),
-        )
-        .unwrap();
-        let lowered = antirea_ir::lower_llvm_module_functions(
-            &ir_text,
-            &["antirea_score".to_string()],
-            0x414E_5449_5245_4156,
-        )
-        .unwrap();
-        let parsed = parse_llvm_vm_ir(&lowered, &table).unwrap();
+        let (lowered, parsed) = ledger_fixture();
 
         for s in 0..8u64 {
             let seed = 202020261111 + s * 524287;

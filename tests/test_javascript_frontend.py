@@ -10,6 +10,35 @@ from antirea import javascript_frontend as jf
 from antirea.javascript_validate import validate_build
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX npm installation layout")
+class TypeScriptDiscoveryTests(unittest.TestCase):
+    def test_prefix_override_and_link_guards_without_running_npm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            node = root / "bin/node"
+            node.parent.mkdir()
+            node.write_bytes(b"node")
+            tools = root / "tools/javascript_frontend"
+            tools.mkdir(parents=True)
+            for helper in ("compile.cjs", "validate.cjs", "runtime.cjs.in"):
+                (tools / helper).write_bytes(b"helper")
+            bundle = root / "lib/node_modules/typescript/lib/typescript.js"
+            bundle.parent.mkdir(parents=True)
+            bundle.write_bytes(b"compiler")
+            (bundle.parent.parent / "package.json").write_text('{"name":"typescript","version":"5.9.3"}')
+            with patch.object(jf, "TOOLS", tools), patch.dict(os.environ, {}, clear=True), \
+                    patch.object(jf.shutil, "which", return_value=str(node)):
+                self.assertEqual(jf.discover_toolchain()["files"]["typescript"]["path"], str(bundle))
+                os.environ["ANTIREA_TYPESCRIPT_JS"] = "relative/typescript.js"
+                with self.assertRaisesRegex(ValueError, "absolute"):
+                    jf.discover_toolchain()
+                link = root / "typescript.js"
+                link.symlink_to(bundle)
+                os.environ["ANTIREA_TYPESCRIPT_JS"] = str(link)
+                with self.assertRaisesRegex(ValueError, "Links"):
+                    jf.discover_toolchain()
+
+
 class JavaScriptFrontendTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

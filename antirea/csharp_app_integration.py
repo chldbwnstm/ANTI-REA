@@ -61,7 +61,7 @@ Scope / non-claims (fail closed, never overclaim):
   * Installed C# toolchain + owned source only. No install/restore/download/
     publish/push. Received code is never executed.
   * Child processes are bounded, run under a minimal private env and are cleaned
-    up. Windows Job cleanup is cleanup evidence, not an atomic security sandbox;
+    up. Windows Job or POSIX group cleanup is limited to the owned job or group;
     process ownership is not a security boundary.
   * This is an EXPERIMENTAL producer-bound ``explicit_source_integrate`` seam. It
     makes NO performance, defense-strength, whole-application, whole-language or
@@ -81,6 +81,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+
+from .process import posix_receipt_clean
 
 
 SCHEMA_VERSION = 1
@@ -772,7 +774,12 @@ def stage(app_dir, integration_spec_path, pinned: dict, out_dir, *, workspace_ro
     native_library = spec.get("native_library")
     if not isinstance(native_library, str) or not native_library or "/" in native_library or "\\" in native_library:
         raise ProducerIntegrateError("integration spec must name a simple native_library")
-    native_lib_file = native_library + ".dll"
+    from .native_build import MAC_TARGET
+    mac = pinned["report"].get("project", {}).get("target") == MAC_TARGET
+    suffix = ".dylib" if mac else ".dll"
+    if Path(pinned["protected"]["path"]).suffix.lower() != suffix:
+        raise ProducerIntegrateError("native library extension disagrees with the producer target")
+    native_lib_file = native_library + suffix
 
     source_binding = []
     for name in spec["sources"]:
@@ -827,7 +834,7 @@ def stage(app_dir, integration_spec_path, pinned: dict, out_dir, *, workspace_ro
         interop_evidence.append({"export": export, "interop_call": method["interop_call"],
                                  "forwarding_call_present": True})
 
-    # Pin: copy the protected DLL (named from the spec's native_library) and
+    # Pin: copy the protected library (named from the spec's native_library) and
     # re-hash the copy against the producer pin.
     staged_dll = native / native_lib_file
     shutil.copyfile(pinned["protected"]["path"], staged_dll)
@@ -1026,23 +1033,25 @@ def verify_staged_integrity(manifest: dict, pinned: dict, *, workspace_root, pha
 # --------------------------------------------------------------------------- #
 def _clean_env(out_dir: Path, compiler: dict, *, native_core=None) -> dict:
     dotnet_dir = str(Path(compiler["dotnet"]).parent)
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     priv_tmp = out_dir / "_tmp"
     priv_home = out_dir / "_home"
     priv_tmp.mkdir(exist_ok=True)
     priv_home.mkdir(exist_ok=True)
     env = {
-        "SystemRoot": sysroot, "windir": sysroot,
-        "PATH": os.pathsep.join([dotnet_dir, sysroot + r"\System32", sysroot]),
-        "TEMP": str(priv_tmp), "TMP": str(priv_tmp),
-        "USERPROFILE": str(priv_home), "APPDATA": str(priv_home / "AppData/Roaming"),
-        "LOCALAPPDATA": str(priv_home / "AppData/Local"),
         "DOTNET_ROOT": dotnet_dir, "DOTNET_CLI_HOME": str(priv_home),
         "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
         "DOTNET_NOLOGO": "1", "DOTNET_MULTILEVEL_LOOKUP": "0",
         "NUGET_PACKAGES": str(priv_home / "nuget"),
-        "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
     }
+    if os.name == "posix":
+        env.update(HOME=str(priv_home), TMPDIR=str(priv_tmp), PATH=dotnet_dir)
+    else:
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        env.update(SystemRoot=sysroot, windir=sysroot,
+                   PATH=os.pathsep.join([dotnet_dir, sysroot + r"\System32", sysroot]),
+                   TEMP=str(priv_tmp), TMP=str(priv_tmp), USERPROFILE=str(priv_home),
+                   APPDATA=str(priv_home / "AppData/Roaming"), LOCALAPPDATA=str(priv_home / "AppData/Local"),
+                   PROCESSOR_ARCHITECTURE=os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"))
     if native_core is not None:
         env["ANTIREA_NATIVE_CORE"] = str(native_core)
     return env
@@ -1211,14 +1220,14 @@ def _clean_completion(proc: dict) -> bool:
     empty (active_after==0) and closed, with method ``windows_job`` and a
     confirmed owned-parent exit whose ``parent_pid`` matches the launched ``pid``.
     Fails closed if timed out, cancelled, or the return code is not an int."""
+    if os.name == "posix":
+        return posix_receipt_clean(proc)
     if proc.get("timed_out") or proc.get("cancelled") or not isinstance(proc.get("returncode"), int):
         return False
     c = proc.get("cleanup", {}) or {}
     if not bool(c.get("parent_exit_confirmed")):
         return False
-    if os.name != "nt":
-        return True
-    return (c.get("method") == "windows_job"
+    return (os.name == "nt" and c.get("method") == "windows_job"
             and bool(c.get("job_assigned"))
             and c.get("active_after") == 0
             and c.get("status") == "assigned_job_empty"
@@ -1478,7 +1487,8 @@ def build_and_compare(staging: dict, pinned: dict, cases: list, *, workspace_roo
     control_ok = (control["clean"] and control["returncode"] == 0 and control_exc is None
                   and control_expectation is not None and control_expectation["satisfied"])
     route_proofs = []
-    expected = {"missing-core": ("System.DllNotFoundException", _clean_env(out, compiler, native_core=out / "_absent_core.dll")),
+    absent = out / ("_absent_core" + Path(native_core).suffix)
+    expected = {"missing-core": ("System.DllNotFoundException", _clean_env(out, compiler, native_core=absent)),
                 "unset-core": ("System.InvalidOperationException", base_env)}
     for label, (want_exc, env) in expected.items():
         dep = run_exe(deployable_dll, control_args, env, "route-" + label)
@@ -1558,7 +1568,7 @@ def build_and_compare(staging: dict, pinned: dict, cases: list, *, workspace_roo
         "comparisons": comparisons, "raw_arrays": raw, "commands": commands,
         "limitations": [
             "Sampled value/boundary/exception equivalence of one owned app; not an exhaustive proof.",
-            "Bounded owned child processes under a minimal private env with Windows Job cleanup; "
+            "Bounded owned child processes under a minimal private env with Windows Job or POSIX group cleanup; "
             "cleanup is not an atomic security sandbox and process ownership is not a security boundary.",
             "IL evidence shows each selected leaf compiled to a single managed call + ret vs the "
             "original arithmetic; the call-target-to-NativeCore binding is evidenced by the preserved "
@@ -2190,7 +2200,7 @@ def project_service_contract() -> dict:
             "caveats": [
                 "net-change detection across the run, not transient swap-and-restore detection",
                 "SHA-256 content hashes, not a cryptographically signed report",
-                "Windows Job cleanup is cleanup evidence, not an atomic security sandbox",
+                "Windows Job or POSIX group cleanup does not provide a security sandbox",
             ],
         },
         "provenance_model": {

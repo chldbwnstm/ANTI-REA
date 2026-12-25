@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import unittest
 
@@ -27,7 +28,8 @@ class SourceMcpEndToEnd(unittest.TestCase):
             payload = json.loads(reply["result"]["content"][0]["text"])
             self.assertFalse(reply["result"]["isError"], payload)
             return payload
-        plan = call("protection_source_plan", project_path=str(root / "samples/multilang/native/c/project.json"))
+        manifest = "project-macos.json" if sys.platform == "darwin" else "project.json"
+        plan = call("protection_source_plan", project_path=str(root / "samples/multilang/native/c" / manifest))
         self.assertEqual(plan["status"], "planned")
         built = call("protection_source_build", plan_id=plan["plan_id"], fingerprint=plan["fingerprint"])
         self.assertEqual(built["status"], "artifact_created_unvalidated")

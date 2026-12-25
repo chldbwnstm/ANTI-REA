@@ -216,6 +216,14 @@ class DatabaseTests(unittest.TestCase):
         args = self.plan()["translation_units"][0]["frontend_argv"]
         self.assertEqual(args, ["/TP", "/D", 'MSG="hello world"', "/FI", "forced.h", "/I", "include"])
 
+    def test_clangcl_colon_flags_and_absolute_source_are_distinct(self):
+        self.entry["arguments"] = [self.tools["clangcl"]["path"], "/std:c++17", "/Zc:__cplusplus",
+                                   "/c", str(self.source)]
+        self.write([self.entry])
+        unit = self.plan()["translation_units"][0]
+        self.assertEqual(unit["source_operand"], str(self.source))
+        self.assertEqual(unit["frontend_argv"], ["/std:c++17", "/Zc:__cplusplus"])
+
     def test_directory_and_all_explicit_path_inputs_are_preserved(self):
         self.entry.update(directory=str(self.build), file="../project/unit.cpp")
         self.entry["arguments"] = [self.tools["clangxx"]["path"], "-I", "../project/include", "-include", "../project/forced.h", "-c", "../project/unit.cpp"]

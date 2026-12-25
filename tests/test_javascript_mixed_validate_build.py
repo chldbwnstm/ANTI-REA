@@ -79,10 +79,15 @@ class ValidateBuildTests(_Base):
             self.assertEqual(reply["status"], "ok")
             self.assertIn("outputs_second", reply)
             cleanup = res["execution"][arm]["cleanup"]
-            self.assertTrue(cleanup.get("job_assigned"))
-            self.assertEqual(cleanup.get("active_after"), 0)
             self.assertTrue(cleanup.get("parent_exit_confirmed"))
-            self.assertTrue(cleanup.get("job_handle_closed"))
+            if os.name == "nt":
+                self.assertTrue(cleanup.get("job_assigned"))
+                self.assertEqual(cleanup.get("active_after"), 0)
+                self.assertTrue(cleanup.get("job_handle_closed"))
+            else:
+                self.assertEqual(cleanup.get("method"), "posix_process_group")
+                self.assertEqual(cleanup.get("status"), "group_absent")
+                self.assertEqual(cleanup.get("parent_pid"), res["execution"][arm]["pid"])
         self.assertTrue((self.ws / ".runs" / "validate" / "validation.json").is_file())
 
     # -- mismatch -------------------------------------------------------------

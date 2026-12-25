@@ -659,6 +659,32 @@ class VerifyEngineReportTests(_TmpWs):
 # ---------------------------------------------------------------------------
 
 class VerifyChildEvidenceTests(_TmpWs):
+    def test_macos_verifies_its_own_preparation_and_posix_receipts(self):
+        report, out, cases = self._setup()
+        prep = report["preparation_commands"]
+        self._prep(report, "cl-adapter")["label"] = "clang-adapter"
+        for pid, label in enumerate(("find-clang", "find-ld"), 5000):
+            prep.append(dict(_child(out, label, pid, 0), label=label, kind="sdk_capture",
+                             tool="/usr/bin/xcrun", cwd=str(out)))
+        verify = lambda: ja._verify_child_evidence(report, engine_out=out, cases=cases, mac=True)
+        self.assertFalse(verify()["authentic"])
+        for entry in prep + report["comparison"]["commands"]:
+            raw = json.loads(Path(entry["receipt_path"]).read_bytes())
+            raw["cleanup"] = {"method": "posix_process_group", "status": "group_absent",
+                              "parent_pid": raw["pid"], "parent_exit_confirmed": True}
+            self._set_receipt(entry, raw)
+        self.assertTrue(verify()["authentic"])
+        self.assertFalse(self._verify(report, out, cases)["authentic"])
+        raw["returncode"] = -9
+        self._set_receipt(entry, raw)
+        self.assertFalse(verify()["controls_ok"])
+        raw["returncode"] = 1
+        raw["cleanup"]["parent_pid"] += 1
+        self._set_receipt(entry, raw)
+        self.assertFalse(verify()["authentic"])
+        prep.pop()
+        self.assertFalse(verify()["prep_ok"])
+
     def _setup(self):
         cases = ja._validate_app_contract(_valid_contract())
         out = self.ws / ("engine-" + uuid.uuid4().hex[:8])
@@ -919,6 +945,25 @@ class VerifyChildEvidenceTests(_TmpWs):
 # ---------------------------------------------------------------------------
 
 class InventoryBundleTests(_TmpWs):
+    def test_macos_inventory_binds_the_exact_dylib_pair_and_quotes_arguments(self):
+        files = {"native/libprotected.dylib": _NATIVE_BYTES, "native/libadapter.dylib": _ADAPTER_DLL,
+                 "sample/App.class": _APP_CLASS}
+        report, out, producer, artifacts = self._setup(files=files)
+        report["deployment"].update(native_core="native/libprotected.dylib", jni_adapter="native/libadapter.dylib")
+        report["staging"] = {"jni_adapter_sha256": ja._digest(_ADAPTER_DLL)}
+        def inventory():
+            return ja._inventory_bundle(report, engine_out=out, artifacts=artifacts,
+                                        expected_native_sha=_PROT_SHA, report=producer)
+        with self.assertRaises(JvmApplicationError):
+            inventory()
+        producer["project"] = {"target": ja.MAC_TARGET}
+        bundle = inventory()
+        instructions = ja._launch_instructions(bundle, [{"args": ["two words", "$HOME"]}])
+        self.assertIn("java -cp . sample.App 'two words' '$HOME'", instructions)
+        report["staging"]["jni_adapter_sha256"] = _PROT_SHA
+        with self.assertRaisesRegex(JvmApplicationError, "JNI adapter"):
+            inventory()
+
     def _setup(self, *, files=None, mutate_report=None, extra_disk=None, drop_disk=None, outside=False):
         engine_out = self.ws / "engine_out"
         engine_out.mkdir()

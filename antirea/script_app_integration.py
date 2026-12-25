@@ -10,7 +10,7 @@ module is the RAW original selected source (Python and mixed JavaScript) or an
 independently compiled reference (pure JavaScript export syntax and all TypeScript)
 -- NEVER the producer baseline -- and a ``protected`` tree whose core module is the
 reused protected artifact. The engine then proves -- by re-deriving every pin from on-disk bytes and
-recording complete bounded Windows-Job process receipts -- that the explicit sample
+recording complete bounded child-process receipts -- that the explicit sample
 cases produce identical stdout/returncode across THREE arms (original, protected
 and an independently copied relocatable deployment bundle), that a missing-module
 control in a private copy fails the corresponding successful case, and that the
@@ -35,8 +35,8 @@ Scope / non-claims (fail closed, never overclaim):
     ``rea-analysis-reports``/``defense-loop``) are rejected lexically before any
     filesystem access, except the real workspace STOP existence probe.
   * Child processes are bounded, run under a minimal private allowlisted env with a
-    private TEMP/HOME and are cleaned up under a Windows Job. Job cleanup is cleanup
-    evidence, NOT an atomic security sandbox; process ownership is not a boundary.
+    private TEMP/HOME. Cleanup covers the Windows Job or POSIX process group.
+    Processes can leave a POSIX group, so this is not a security sandbox.
   * A passing sample comparison proves dependency PRESENCE, not that every selected
     function is reached, not call-tracing, not whole-application/whole-language
     correctness. ``external_resistance`` and ``performance_acceptance`` stay
@@ -55,6 +55,8 @@ import time
 
 from . import jvm_app_integration as safe, process
 
+
+_receipt_clean = safe._strict_receipt_clean if os.name == "nt" else process.posix_receipt_clean
 
 SCHEMA_VERSION = 1
 SPEC_KIND = "script_application_integration"
@@ -546,7 +548,7 @@ def _verify_prep_receipt(entry, staging_dir: Path, seen: set) -> dict:
     if hashlib.sha256(data).hexdigest() != entry["receipt_sha256"]:
         raise ScriptIntegrateError("preparation receipt bytes disagree with the recorded hash")
     parsed = json.loads(data.decode("utf-8"))
-    if not safe._strict_receipt_clean(parsed) or parsed.get("returncode") != 0:
+    if not _receipt_clean(parsed) or parsed.get("returncode") != 0:
         raise ScriptIntegrateError("preparation child did not exit cleanly with returncode 0")
     for logkey, rawkey in (("stdout_log", "stdout"), ("stderr_log", "stderr")):
         logp = _sc(safe._no_links, Path(os.path.abspath(entry[logkey])))
@@ -571,16 +573,19 @@ def _clean_env(exec_dir: Path, exe: str, language: str) -> dict:
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     exe_dir = str(Path(exe).parent)
     priv_tmp, priv_home = safe._private_dirs(exec_dir)
-    env = {
-        "SystemRoot": sysroot, "windir": sysroot, "SystemDrive": "C:",
-        "COMSPEC": str(Path(sysroot) / "System32" / "cmd.exe"),
-        "PATHEXT": ".COM;.EXE;.BAT;.CMD",
-        "PATH": os.pathsep.join([exe_dir, sysroot + r"\System32", sysroot]),
-        "TEMP": str(priv_tmp), "TMP": str(priv_tmp), "USERPROFILE": str(priv_home),
-        "APPDATA": str(priv_home / "AppData" / "Roaming"),
-        "LOCALAPPDATA": str(priv_home / "AppData" / "Local"),
-        "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
-    }
+    if os.name == "posix":
+        env = {"HOME": str(priv_home), "TMPDIR": str(priv_tmp), "PATH": exe_dir}
+    else:
+        env = {
+            "SystemRoot": sysroot, "windir": sysroot, "SystemDrive": "C:",
+            "COMSPEC": str(Path(sysroot) / "System32" / "cmd.exe"),
+            "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+            "PATH": os.pathsep.join([exe_dir, sysroot + r"\System32", sysroot]),
+            "TEMP": str(priv_tmp), "TMP": str(priv_tmp), "USERPROFILE": str(priv_home),
+            "APPDATA": str(priv_home / "AppData" / "Roaming"),
+            "LOCALAPPDATA": str(priv_home / "AppData" / "Local"),
+            "PROCESSOR_ARCHITECTURE": os.environ.get("PROCESSOR_ARCHITECTURE", "AMD64"),
+        }
     if language == "python":
         # Isolated interpreter (-I/-S in argv) plus no bytecode so a run never mutates
         # the staged tree with __pycache__ (which the deploy bundle forbids).
@@ -647,8 +652,8 @@ def run_integration(*, language, source_root, input_files, producer, spec, contr
     deadline = time.monotonic() + timeout_seconds
     if not isinstance(language, str) or language not in _ADAPTER_MODULES:
         raise ScriptIntegrateError("unsupported language: " + str(language))
-    if os.name != "nt":
-        raise ScriptIntegrateError("script application integration requires Windows Job receipts")
+    if os.name not in {"posix", "nt"}:
+        raise ScriptIntegrateError("missing a supported child process cleanup method")
     source_root = _sc(safe._no_links, Path(os.path.abspath(source_root)))
     output = _sc(safe._no_links, Path(os.path.abspath(output_dir)))
     stop = Path(os.path.abspath(stop_file))
@@ -736,7 +741,7 @@ def run_integration(*, language, source_root, input_files, producer, spec, contr
         record = _sc(safe._persisted_receipt, proc, prefix)
         if proc != record["parsed"]:
             raise ScriptIntegrateError("returned and persisted child receipts differ")
-        if not safe._strict_receipt_clean(record["parsed"]):
+        if not _receipt_clean(record["parsed"]):
             raise ScriptIntegrateError("child receipt is unclean/timed-out/cancelled")
         for key in ("receipt_path", "stdout_log", "stderr_log"):
             path = _sc(safe._no_links, Path(os.path.abspath(record[key])))

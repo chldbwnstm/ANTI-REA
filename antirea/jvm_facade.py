@@ -94,7 +94,7 @@ GENERATION_LIMITATIONS = [
     "outside this contract; this is not general JVM API equivalence.",
     "Generation does not compile, execute, download or publish; actual toolchain, load and "
     "behavior results belong to separate harnessed verification, not inferred from source.",
-    "Windows x64 only, matching the pinned native builder and JNI adapter.",
+    "Windows x64 or Apple Silicon macOS with the corresponding native builder and JNI adapter.",
 ]
 INSPECTION_LIMITATIONS = [
     "Static reference check only: the application constant pool must reference nothing of the "

@@ -16,9 +16,11 @@ import re
 import stat
 import uuid
 
-from .native_application import (
-    _guard_saved_plan_paths, _guarded_tree_preflight, _receipt_clean,
-)
+from .native_application import _guard_saved_plan_paths, _guarded_tree_preflight
+if os.name == "nt":
+    from .native_application import _receipt_clean
+else:
+    from .process import posix_receipt_clean as _receipt_clean
 from .protectors import _job_lock, _json, _no_links
 from .projects import _create_json, _encoded
 
@@ -272,7 +274,7 @@ def _receipt_evidence(process, engine_out, seen_paths, pins, *, expected_argv=No
                       stdout_limit=1024 * 1024):
     """Derive observations from a distinct, complete persisted process receipt."""
     _require(isinstance(process, dict) and _receipt_clean(process),
-             "missing or incomplete Windows Job process receipt")
+             "missing or incomplete process cleanup receipt")
     stdout = _path(process.get("stdout"), inside=engine_out)
     stderr = _path(process.get("stderr"), inside=engine_out)
     suffix = ".stdout.log"

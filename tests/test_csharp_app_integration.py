@@ -750,7 +750,7 @@ class BoundedHelperNegativeTests(unittest.TestCase):
 
     def test_no_links_reserved_component_rejected_lexically(self):
         with self.assertRaises(cai.ProducerIntegrateError):
-            cai._no_links(Path(r"C:\__synthetic_w6_root__\attackerfolder\x"))
+            cai._no_links(Path(support.ROOT.anchor) / "__synthetic_w6_root__" / "attackerfolder" / "x")
 
     def test_nonregular_path_rejected(self):
         with _tmp() as td:
@@ -885,7 +885,7 @@ class ProducerSourceLocationTests(unittest.TestCase):
     def test_source_outside_workspace_rejected(self):
         # Synthetic absolute path NOT under the workspace root (never created): the
         # loader rejects it on the is_relative_to(root) check, before any read/hash.
-        outside = r"C:\__w6_outside_synthetic__\External.cs"
+        outside = str(Path(support.ROOT.anchor) / "__w6_outside_synthetic__" / "External.cs")
         self.assertFalse(Path(outside).is_relative_to(support.ROOT))
         self.assertFalse(os.path.exists(outside))
         with _tmp() as td:

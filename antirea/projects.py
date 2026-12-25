@@ -17,6 +17,7 @@ import sys
 import uuid
 
 from .languages import language_catalog
+from .native_build import MAC_DEFAULT_SEED, MAC_TARGET
 from .protectors import _absolute, _no_links, _read, _job_lock, _json
 
 
@@ -71,7 +72,7 @@ def _inspect(path, *, workspace_root=None):
     if language == "go":
         from .go_frontend import inspect_project
         return inspect_project(path)
-    if language == "swift":
+    if language == "swift" and project.get("target") != MAC_TARGET:
         from .swift_frontend import inspect_project
         return inspect_project(path)
     from .native_build import inspect_project
@@ -106,7 +107,7 @@ def _build(path, output, *, workspace_root, seed):
     if language == "go":
         from .go_frontend import build_project
         return build_project(path, output, workspace_root=workspace_root, seed=seed)
-    if language == "swift":
+    if language == "swift" and project.get("target") != MAC_TARGET:
         from .swift_frontend import build_project
         return build_project(path, output, workspace_root=workspace_root, seed=seed)
     from .native_build import build_project
@@ -195,10 +196,13 @@ class ProjectService:
     def _toolchain(self, inspection=None):
         inspection = inspection or {}
         native_required = inspection.get("language") not in {"python", "javascript", "typescript"}
+        mac = native_required and inspection.get("target") == MAC_TARGET
+        if mac and inspection.get("blockers"):
+            return {"status": "unsupported", "declared_target": inspection.get("target")}
         path = self.root / ".tools" / "kagura-toolchain.json"
-        if native_required and not path.exists():
+        if native_required and not mac and not path.exists():
             return {"path": str(path), "sha256": None, "status": "missing"}
-        raw = _read(path, MAX_JSON_BYTES) if native_required else None
+        raw = _read(path, MAX_JSON_BYTES) if native_required and not mac else None
         data = _json(raw) if raw is not None else {}
         if not isinstance(data, dict):
             raise ValueError("toolchain manifest must be an object")
@@ -213,7 +217,12 @@ class ProjectService:
         if isinstance(data.get("kagura_source"), str):
             candidates["runtime_source"] = str(Path(data["kagura_source"]) / "runtime" / "core" / "vm_interpreter.c")
             candidates["opcode_source"] = str(Path(data["kagura_source"]) / "include" / "kagura" / "VMOpcodes.def")
-        rustc = shutil.which("rustc") if native_required else None
+        if mac:
+            from .native_macos import tool_paths
+            candidates.update(tool_paths())
+            if inspection["language"] == "swift":
+                candidates["swiftc"] = "/usr/bin/swiftc"
+        rustc = shutil.which("rustc") if native_required and not mac else None
         if rustc:
             candidates["rustc_launcher"] = rustc
         candidates["python_executable"] = sys.executable
@@ -274,12 +283,14 @@ class ProjectService:
                            "hardlink_count": before.st_nlink}
             if value in compiler_inputs and digest != compiler_inputs[value]:
                 raise ValueError("frontend compiler input changed during inspection")
-        return {"path": str(path) if native_required else None,
-                "sha256": _digest(raw) if raw is not None else None, "status": "present",
+        missing = mac and (not {"cargo", "rustc"} <= tools.keys()
+                           or any("sha256" not in entry for entry in tools.values()))
+        return {"path": str(path) if raw is not None else None,
+                "sha256": _digest(raw) if raw is not None else None, "status": "missing" if missing else "present",
                 "native_toolchain_required": native_required,
                 "tools": tools,
                 "declared_llvm_version": data.get("llvm_version"),
-                "declared_target": data.get("target"),
+                "declared_target": inspection.get("target") if mac else data.get("target"),
                 "declared_kagura_commit": data.get("kagura_commit")}
 
     def _new_job(self):
@@ -383,15 +394,17 @@ class ProjectService:
         _create_json(directory / "plan.json", plan)
         return {**plan, "fingerprint": _digest(_encoded(plan)), "status": "blocked"}
 
-    def plan(self, project_path, *, seed=1729):
-        if type(seed) is not int or not 1 <= seed <= 0x7FFFFFFF:
+    def plan(self, project_path, *, seed=None):
+        if seed is not None and (type(seed) is not int or not 1 <= seed <= 0x7FFFFFFF):
             raise ValueError("seed must be an integer between 1 and 2147483647")
         path = self._owned(project_path)
         raw = _read(path, MAX_JSON_BYTES)
         project = _json(raw)
         if isinstance(project, dict) and "rust_cargo" in project:
-            return self._plan_cargo(path, raw, seed=seed)
+            return self._plan_cargo(path, raw, seed=1729 if seed is None else seed)
         inspection = _inspect(path, workspace_root=self.root)
+        if seed is None:
+            seed = MAC_DEFAULT_SEED if inspection.get("target") == MAC_TARGET else 1729
         snapshot = self._snapshot(path, inspection)
         if _digest(_read(path, MAX_JSON_BYTES)) != _digest(raw):
             raise ValueError("project changed during inspection")

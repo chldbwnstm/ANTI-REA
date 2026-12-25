@@ -69,7 +69,7 @@ class NativeProjectTests(unittest.TestCase):
                 nb.inspect_project(self.project)
 
     def test_target_and_artifact_explicit_blockers(self):
-        self.value.update(target="aarch64-apple-darwin", artifact="executable")
+        self.value.update(target="aarch64-unknown-linux-gnu", artifact="executable")
         self.save()
         info = nb.inspect_project(self.project)
         self.assertEqual(info["route_status"], "unsupported")

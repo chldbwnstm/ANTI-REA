@@ -5,6 +5,15 @@ A minimal ordinary Go program whose protected build substitutes same-name
 byte-for-byte identical. It is a defender fixture only; it does not attack, and it
 performs no builds by itself.
 
+## Apple Silicon
+
+Use `project-macos.json` with `native-contract.json` for scalar validation.
+Use `integration.json` and `application-contract.json` for the app. The original
+build has cgo disabled. Only the protected build uses the generated cgo bridge
+and Apple Clang. The deployment contains `app` and `libprotected.dylib`.
+Set `ANTIREA_NATIVE_CORE` to the absolute path of that library when running the app.
+See the [macOS guide](../../../docs/macos.md) for prerequisites.
+
 ## Files
 
 - `core.go` — the original owned core. Derived **unchanged** from

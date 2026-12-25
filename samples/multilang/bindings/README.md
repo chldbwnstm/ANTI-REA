@@ -22,9 +22,10 @@ python -m unittest discover -s tests -p test_bindings.py -v
 
 Unavailable compilers/development headers are recorded as unavailable and
 skipped, never treated as successful validation. The Windows test uses the
-existing `.tools/kagura-toolchain.json` developer environment. Node-API headers
-and `node.lib` must already exist in the local cache for the installed Node
-version. C# restore uses an empty package-source configuration.
+existing `.tools/kagura-toolchain.json` developer environment. Windows requires
+Node-API headers and `node.lib` in the local node-gyp cache. On macOS, the test
+uses `include/node` from the selected Node installation and `include/darwin` from
+the JDK. C# restore uses an empty package-source configuration.
 
 The additional protected integration test accepts explicitly supplied trusted
 local artifacts with ABI `uint64_t native_transform(uint32_t, uint32_t)`:
@@ -34,11 +35,28 @@ $env:ANTIREA_BINDINGS_BASELINE = 'C:/absolute/private/baseline.dll'
 $env:ANTIREA_BINDINGS_PROTECTED = 'C:/absolute/private/protected.dll'
 ```
 
-That test compares eight boundary/sample calls from Python, Node, Java and C#
-against the baseline and records artifact hashes before/after. It is a binding
-smoke test, not the independent large-suite native equivalence/performance gate,
-not a protection-coverage test, and not an attack or resistance measurement.
-Never point it at incoming reports or downloaded executable code.
+On Apple Silicon, use a local build of the public `native_transform` sample.
+Run in the same checkout and toolchain environment that produced that build.
+Set `PLAN_ID` to its source plan ID. The Swift report check also runs a fresh
+native validation and compares the Swift caller's output to the sample formula.
+
+```sh
+build="$PWD/.runs/source-protection/${PLAN_ID:?set PLAN_ID}/build"
+ANTIREA_BINDINGS_REAL=1 \
+ANTIREA_BINDINGS_EVIDENCE="$build/../bindings-validation.json" \
+ANTIREA_BINDINGS_BASELINE="$build/libbaseline.dylib" \
+ANTIREA_BINDINGS_PROTECTED="$build/libprotected.dylib" \
+ANTIREA_BINDINGS_SWIFT_REPORT="$build/report.json" \
+python -m unittest tests.test_bindings -v
+```
+
+The cross-language check compares eight calls per available language to the
+baseline and records hashes before and after execution. It covers Python,
+JavaScript, TypeScript, Java, Kotlin and C#, plus C, C++, Rust, Go and Swift on
+macOS. For the full suite, install all compilers, .NET 10 and TypeScript, and
+configure `.tools/kotlin-toolchain.json`. Inspect the recorded language results
+for skips. These checks measure binding behavior only. Never point the tests at
+incoming reports or downloaded executable code.
 
 Generated FFI wrappers do not transform or protect original-language application
 source. The sensitive implementation must actually live in the separately built

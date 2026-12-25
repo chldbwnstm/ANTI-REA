@@ -14,30 +14,18 @@ cross-seam coverage, and the samples will NEVER ship ``.class`` /
   class bytes (``_synth_classfile``), TEMP pinned producer fixtures built on disk,
   and a CONCRETE MOCKED engine object for the service's engine-API seam. No source
   text is grepped; behaviour is driven through the real functions.
-* Has exactly ONE optional gate, the explicit opt-in ``ANTIREA_RUN_JVM_APP_E2E``
-  (a real compiler/target end-to-end run), which stays OFF here. Every other test
-  runs unconditionally.
-* Contains a single honest landing-gate test for the not-yet-landed facade lane
-  (``antirea.jvm_facade``): it hard-imports and FAILS while the module is absent,
-  converting to real coverage the moment the facade lane lands. The audit
-  worker_done reports facade behavioural coverage as the remaining incomplete work.
-
-EXECUTION
-=========
-PURE / NO COMPILER OR TARGET. These tests invoke no ``javac``/``java``/
-``kotlinc``/native builder/child process. They are run by the audit lane through
-the OUTER bounded ``antirea.process.run_logged`` wrapper
-(``.runs/phase21-audit/run_focused.py``: clean allowlisted env, private TEMP,
-fresh run dir, real ``.runs/defense-loop/STOP`` cancel-file, Windows Job
-empty/closed/parent-exit receipt, source/tool pins before+after). Root's
-post-freeze full suite remains the authoritative run. Sampled equivalence is NOT
-REA resistance, performance, or whole-language support.
+* Only the explicitly enabled ANTIREA_RUN_JVM_APP_E2E tests require real
+  compilers. They build the two owned arithmetic samples, compare each app,
+  and re-run the manifest-only bundles after relocation. All child processes
+  have bounded execution and cleanup checks. These are functional tests.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
+import sys
 import struct
 import tempfile
 import types
@@ -826,10 +814,52 @@ class RepairedDefectRegressionTests(unittest.TestCase):
 
 @unittest.skipUnless(RUN_E2E, "opt-in real compiler/target e2e (ANTIREA_RUN_JVM_APP_E2E=1); OFF by default")
 class OptInEndToEndTests(unittest.TestCase):
-    def test_placeholder_requires_root_frozen_toolchain(self):
-        # The only legitimate skip gate. Real producer build + source-integrate +
-        # relocation is owned by root post-freeze; this never runs in the audit lane.
-        self.fail("ANTIREA_RUN_JVM_APP_E2E is set but real compiler/target e2e is root-owned, not audit-lane")
+    def _run_sample(self, language):
+        from antirea.projects import ProjectService
+        sample = REPO_ROOT / "samples/multilang" / (language + "_application")
+        manifest = "project-macos.json" if sys.platform == "darwin" else "project.json"
+        service = ProjectService(REPO_ROOT)
+        plan = service.plan(str(sample / manifest))
+        self.assertEqual(plan["status"], "planned", plan["blockers"])
+        build = service.build(plan["plan_id"], plan["fingerprint"])
+        self.assertEqual(build["status"], "artifact_created_unvalidated", build.get("error"))
+        contract = sample / "application-contract.json"
+        result = service.integrate(plan["plan_id"], str(sample / "integration.json"), str(contract))
+        self.assertEqual(result["status"], S.PUBLIC_STATUS_PASSED, result)
+        self.assertTrue(result["child_evidence_authentic"])
+        self.assertTrue(result["engine_report_authentic"])
+        cases = json.loads(contract.read_bytes())["cases"]
+        self.assertEqual(result["total_cases"], len(cases))
+        self._relocate(result["deployment_bundle"], cases, plan["inspection"]["compiler"])
+
+    def _relocate(self, bundle, cases, compiler):
+        from antirea.process import run_logged
+        mac = sys.platform == "darwin"
+        with _tmp() as d:
+            root = Path(d)
+            app = root / "relocated app"
+            for item in bundle["files"]:
+                relative = item["relative_path"]
+                dest = app / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(Path(bundle["path"]) / relative, dest)
+                self.assertEqual(_sha256_bytes(dest.read_bytes()), item["sha256"])
+            env = E._clean_jvm_env(root, compiler, mac=mac, adapter=app / bundle["jni_adapter"],
+                                   native_core=app / bundle["native_core"])
+            launch = [compiler["java"], "-cp", os.pathsep.join(bundle["classpath_entries"]), bundle["main_class"]]
+            for idx, case in enumerate(cases):
+                with self.subTest(case=case["label"]):
+                    receipt = run_logged([*launch, *case["args"]], app, root / f"case-{idx}", timeout=60,
+                                         env=env, cancel_file=REPO_ROOT / E.STOP_RELATIVE)
+                    self.assertTrue(S._receipt_clean(receipt, mac=mac), receipt)
+                    self.assertEqual(receipt["returncode"], case["expect"]["returncode"])
+                    self.assertEqual(Path(receipt["stdout"]).read_bytes(), case["expect"]["stdout"].encode())
+
+    def test_java_sample(self):
+        self._run_sample("java")
+
+    def test_kotlin_sample(self):
+        self._run_sample("kotlin")
 
 
 if __name__ == "__main__":  # pragma: no cover

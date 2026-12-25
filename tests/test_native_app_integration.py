@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -220,11 +221,32 @@ class NativeEngineOrchestrationTests(unittest.TestCase):
         return proc
 
     def run_engine(self):
-        with patch.object(engine, "_compiler", return_value=self.compiler), \
+        # This fixture supplies Windows paths, compiler output and Job records.
+        windows = SimpleNamespace(**{**vars(os), "name": "nt", "pathsep": ";"})
+        with patch.object(engine, "os", windows), \
+                patch.object(engine, "_compiler", return_value=self.compiler), \
                 patch.object(engine, "_facade_manifest", side_effect=self.facade), \
                 patch.object(engine.process, "run_logged", side_effect=self.child):
             return engine.run_integration(producer_report_path=self.report_path, integration_spec_path=self.spec,
                 application_contract_path=self.cases, output_dir=self.root / ".runs/integration", workspace_root=self.root)
+
+    @unittest.skipUnless(os.name == "posix", "Unix executable mode")
+    def test_apple_deployment_requires_only_the_executable_and_library(self):
+        bundle = self.root / "deployment"
+        bundle.mkdir()
+        names = ["app", "libprotected.dylib"]
+        for name in names:
+            (bundle / name).write_bytes(name.encode())
+        (bundle / "app").chmod(0o600)
+        with self.assertRaises(engine.NativeIntegrateError):
+            engine._deployment(bundle, names, set(), mac=True)
+        (bundle / "app").chmod(0o700)
+        receipt = engine._deployment(bundle, names, set(), mac=True)
+        self.assertEqual(receipt["native_core"], names[1])
+        self.assertEqual(receipt["runtime_files"], [])
+        (bundle / "extra.dylib").write_bytes(b"unexpected")
+        with self.assertRaises(engine.NativeIntegrateError):
+            engine._deployment(bundle, [*names, "extra.dylib"], set(), mac=True)
 
     def test_mocked_flow_preserves_raw_crlf_and_exact_references(self):
         result = self.run_engine()

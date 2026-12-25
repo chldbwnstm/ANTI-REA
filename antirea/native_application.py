@@ -4,12 +4,12 @@
 This binds an already-reviewed native source build (the "producer": a successful
 ``go_typed_native`` or ``swift_llvm_native`` source-plan/source-build that lowered
 selected scalar integer static roots of a separated pure-scalar CORE SOURCE project
-into a protected native core DLL) to an ordinary Go or Swift application that lives
+into a protected native shared library) to an ordinary Go or Swift application that lives
 in the SAME fingerprinted project tree, then EXPLICITLY compiles and runs that
 managed application -- original vs protected -- over an explicit application-sample
 contract, and packages a minimal deployable bundle (the protected executable built
 from the unchanged application sources + generated same-name core facade/binding
-sources + the reused pinned protected native core DLL + any pinned Swift runtime
+sources + the reused pinned protected library + any pinned Swift runtime
 DLLs actually needed -- NEVER the original core sources/objects/baseline artifact).
 
 It is a distinct, explicit execution step -- never an implicit part of plan/build.
@@ -17,7 +17,7 @@ Only ``go_typed_native`` (go) or ``swift_llvm_native`` (swift) is supported here
 any other backend is rejected cleanly without touching its routes.
 
 The heavy lifting (facade parsing/generation/checking, byte-preserving application
-compilation, tamper-evident staging, bounded owned child processes with Windows Job
+compilation, tamper-evident staging, bounded owned child processes with Windows Job or POSIX group
 cleanup, and the exact deployment packaging) is performed by the owned trusted
 engine module :mod:`antirea.native_app_integration`, loaded lazily BY TRUSTED NAME
 only. This module owns the public service contract: it rebinds the existing source
@@ -41,9 +41,9 @@ Scope / non-claims (fail closed, never overclaim):
     reference executable. The inventory proves no deployed file's bytes equal any
     such forbidden original.
   * Neither runtime uses an external adapter DLL, so there are NO adapter controls;
-    the only fail-closed controls are a missing native-core DLL and an unset
+    the only fail-closed controls are a missing native library and an unset
     ``ANTIREA_NATIVE_CORE`` environment variable.
-  * Bounded owned child processes with Windows Job cleanup are cleanup evidence, not
+  * Bounded owned child processes with Windows Job or POSIX group cleanup are cleanup evidence, not
     an atomic security sandbox, and process ownership is not a security boundary.
   * Sampled functional equivalence over explicit cases only. Performance, defense
     strength and external-attack resistance remain ``not_evaluated``.
@@ -61,8 +61,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import shlex
 import uuid
 
+from .native_build import MAC_TARGET
+from .process import posix_receipt_clean
 from .protectors import ProtectorError, _job_lock, _json, _no_links, _read
 
 
@@ -575,7 +578,7 @@ def _validate_producer_contract_schema(contract, exports) -> None:
 
 
 def _authenticate_producer_origin(source_report: dict, *, directory: Path, language: str,
-                                  inspection: dict) -> dict:
+                                  inspection: dict, root=None) -> dict:
     """Independently re-derive and authenticate the producer scalar-ABI contract and
     the native build origin from disk, BEFORE the engine runs. A syntax-only native
     pin is insufficient: the contract file's ACTUAL bytes must match the producer's
@@ -646,12 +649,20 @@ def _authenticate_producer_origin(source_report: dict, *, directory: Path, langu
         if not isinstance(normalization, dict):
             raise NativeApplicationError("Swift normalization evidence is missing")
         selected = normalization.get("selected_functions")
+    mac = inspection.get("target") == MAC_TARGET
+    if mac:
+        from .native_app_integration import _verify_mac_go
+        try:
+            _verify_mac_go(source_report, root, dir_abs / "build")
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            raise NativeApplicationError("macOS Go origin mismatch: " + str(exc)) from exc
+        selected = exports
     if (not isinstance(selected, list) or not selected or any(not isinstance(s, str) for s in selected)
             or not isinstance(native_coverage.get("selected_functions"), list)
             or set(selected) != set(native_coverage["selected_functions"])
             or not set(exports) <= set(selected)):
         raise NativeApplicationError("selected native closure does not match lowered roots and helpers")
-    if any(not native_coverage.get(key) for key in ("functions", "original_vm", "final_vm")):
+    if not mac and any(not native_coverage.get(key) for key in ("functions", "original_vm", "final_vm")):
         raise NativeApplicationError("native VM structure evidence is missing")
     return {"contract_path": str(contract_abs), "contract_sha256": contract_sha,
             "native_report_path": str(nr_abs), "native_report_sha256": nr_sha}
@@ -727,9 +738,12 @@ def _inventory_bundle(engine_report: dict, *, engine_out: Path, artifacts: dict,
         raise NativeApplicationError("engine deployment block is missing the allowlist")
     if deployment.get("forbidden_absent") is not True:
         raise NativeApplicationError("engine deployment does not assert forbidden_absent")
-    if not isinstance(executable_rel, str) or not executable_rel.lower().endswith(".exe"):
+    mac = source_report.get("project", {}).get("target") == MAC_TARGET
+    if mac and (language != "go" or executable_rel != "app" or native_core_rel != "libprotected.dylib"):
+        raise NativeApplicationError("macOS Go deployment requires app and libprotected.dylib")
+    if not mac and (not isinstance(executable_rel, str) or not executable_rel.lower().endswith(".exe")):
         raise NativeApplicationError("engine deployment executable is malformed")
-    if not isinstance(native_core_rel, str) or not native_core_rel.lower().endswith(".dll"):
+    if not mac and (not isinstance(native_core_rel, str) or not native_core_rel.lower().endswith(".dll")):
         raise NativeApplicationError("engine deployment native_core is malformed")
     if not isinstance(runtime_files, list) or not all(isinstance(r, str) for r in runtime_files):
         raise NativeApplicationError("engine deployment runtime_files is malformed")
@@ -748,7 +762,8 @@ def _inventory_bundle(engine_report: dict, *, engine_out: Path, artifacts: dict,
         if norm.startswith("/") or ":" in norm or any(p in ("", ".", "..") for p in norm.split("/")):
             raise NativeApplicationError("engine deployment relative_path is unsafe: " + rel)
         _reserved_guard(norm)
-        if not norm.lower().endswith(DEPLOY_SUFFIX_ALLOWLIST):
+        allowed = norm in ("app", "libprotected.dylib") if mac else norm.lower().endswith(DEPLOY_SUFFIX_ALLOWLIST)
+        if not allowed:
             raise NativeApplicationError("engine deployment file has a non-allowlisted suffix: " + rel)
         if not isinstance(sha, str) or not _HEX64.fullmatch(sha):
             raise NativeApplicationError("engine deployment file pin is not a sha256: " + rel)
@@ -783,6 +798,8 @@ def _inventory_bundle(engine_report: dict, *, engine_out: Path, artifacts: dict,
 
     deploy_dir = Path(os.path.abspath(deploy_path))
     present = _bounded_bundle_dir(deploy_dir, Path(os.path.abspath(engine_out)))
+    if mac and not os.access(deploy_dir / exe_norm, os.X_OK):
+        raise NativeApplicationError("macOS Go deployment lost its executable permission")
     if set(present) != set(manifest):
         extra = sorted(set(present) - set(manifest))
         absent = sorted(set(manifest) - set(present))
@@ -1085,7 +1102,7 @@ def _read_stdout_log(path, engine_out: Path, label: str) -> bytes:
     return data
 
 
-def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list, required_prep: tuple) -> dict:
+def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list, required_prep: tuple, mac=False) -> dict:
     """Authoritative, log/receipt-based verification of the child evidence.
 
     Independently proves -- never from returned booleans alone -- that:
@@ -1243,7 +1260,7 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list, requ
             clean_ok = False
         if parsed.get("cancelled") is True:
             cancellations.append(lbl)
-        if not _receipt_clean(parsed):
+        if not (posix_receipt_clean(parsed) if mac else _receipt_clean(parsed)):
             clean_ok = False
             miss(lbl, "persisted receipt is not infrastructure-clean")
         receipts[lbl] = parsed
@@ -1341,7 +1358,7 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list, requ
             prep_ok = False
         if parsed.get("cancelled") is True:
             cancellations.append(lbl)
-        if not _receipt_clean(parsed):
+        if not (posix_receipt_clean(parsed) if mac else _receipt_clean(parsed)):
             prep_ok = False
             miss(lbl, "preparation receipt is not infrastructure-clean")
         rc = parsed.get("returncode")
@@ -1392,6 +1409,9 @@ def _launch_instructions(bundle: dict, cases) -> list:
     case, never a hardcoded seed/rounds pair. All paths are bundle-relative so the
     relocation harness can run the bundle from any directory."""
     example = _example_args(cases)
+    if bundle["executable"] == "app":
+        return ["Run from " + bundle["path"],
+                'ANTIREA_NATIVE_CORE="$PWD/libprotected.dylib" ' + shlex.join(["./app", *example])]
     example_str = " ".join('"%s"' % a for a in example) if example else "<app-defined arguments>"
     exe = bundle["executable"].replace("/", "\\")
     core = bundle["native_core"]
@@ -1525,7 +1545,7 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
         #        artifacts equal the producer's, whose VM coverage agrees, and whose
         #        selected closure covers the lowered roots/helpers and exports. --
         producer_origin = _authenticate_producer_origin(report, directory=directory,
-                                                        language=language, inspection=inspection)
+                                                        language=language, inspection=inspection, root=root)
         contract_abspath = Path(producer_origin["contract_path"])
         producer_contract_sha = producer_origin["contract_sha256"]
         report_native_report = producer_origin["native_report_path"]
@@ -1643,7 +1663,7 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
                 "Generated facade/binding sources keep original core identities; original core "
                 "source/object/library/baseline/reference BYTES are not shipped.",
                 "Neither runtime uses an external adapter DLL; controls are missing-core and unset-core only.",
-                "Bounded owned child processes with Windows Job cleanup; cleanup is not an atomic sandbox.",
+                "Bounded owned child processes with Windows Job or POSIX group cleanup; cleanup is not an atomic sandbox.",
                 "Sampled functional equivalence over explicit cases; performance/defense/attack not_evaluated.",
             ],
         }
@@ -1720,7 +1740,7 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
             # vs-protected observations read from the captured logs, two fail-closed
             # controls, and clean pinned preparation receipts.
             child_evidence = _verify_child_evidence(engine_report, engine_out=engine_out, cases=cases,
-                                                    required_prep=required_prep)
+                                                    required_prep=required_prep, mac=inspection.get("target") == MAC_TARGET)
         try:
             plan_unchanged = _digest(_read(plan_file, MAX_PROJECT_BYTES)) == plan_file_sha
         except Exception:

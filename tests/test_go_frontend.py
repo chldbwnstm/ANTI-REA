@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from antirea.go_frontend import (Emitter, GoFrontendError, _compiler, _environment, _run, build_project,
+from antirea.go_frontend import (Emitter, GoFrontendError, _compiler, _environment, _run, _tree_digest, build_project,
     inspect_project, reference_source, resolve_closure, verify_build)
 from antirea.process import run_logged
 
@@ -135,6 +135,23 @@ class LoweringTests(unittest.TestCase):
 
 
 class BoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
+    def test_distribution_digest_keeps_filename_bytes_and_rejects_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "src").mkdir()
+            (root / "pkg/include").mkdir(parents=True)
+            source = root / "src/input.go"
+            source.write_bytes(b"package main")
+            digest = hashlib.sha256(b"src/input.go\0" + hashlib.sha256(source.read_bytes()).digest()).hexdigest()
+            self.assertEqual(_tree_digest(root), {"files": 1, "bytes": 12, "sha256": digest})
+            for dest in [source, source.parent]:
+                link = root / "pkg/include/link"
+                link.symlink_to(dest)
+                with self.assertRaises(GoFrontendError):
+                    _tree_digest(root)
+                link.unlink()
+
     def test_ambient_go_hooks_are_removed(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"GOFLAGS": "-toolexec=evil", "GOCACHEPROG": "evil", "GOTOOLCHAIN": "evil", "GOPROXY": "evil"}):
             env = _environment({"go_root": td}, Path(td))
@@ -145,6 +162,9 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(env["GOENV"], "off")
             self.assertEqual(env["CGO_ENABLED"], "0")
             self.assertEqual(env["GOTELEMETRY"], "off")
+            self.assertEqual((env["GOOS"], env["GOARCH"]), ("windows", "amd64"))
+            mac = _environment({"go_root": td, "target": "aarch64-apple-darwin"}, Path(td))
+            self.assertEqual((mac["GOOS"], mac["GOARCH"], mac["CGO_ENABLED"]), ("darwin", "arm64", "0"))
 
     def test_manifest_unknown_fields_paths_and_exports_rejected(self):
         with tempfile.TemporaryDirectory() as td:

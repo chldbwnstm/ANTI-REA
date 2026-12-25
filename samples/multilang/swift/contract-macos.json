@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "library_name": "protected",
+  "functions": [
+    {
+      "name": "swift_invoice",
+      "return_type": "u64",
+      "parameters": [{"name": "units", "type": "u64"}, {"name": "cost", "type": "u64"}]
+    }
+  ]
+}

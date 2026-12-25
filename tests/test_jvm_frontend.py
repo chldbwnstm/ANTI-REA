@@ -262,6 +262,10 @@ class ProjectTests(unittest.TestCase):
             root=Path(tmp); stdout=root/"stdout"; stdout.write_text("metadata",encoding="utf-8")
             result={"returncode":0,"stdout":str(stdout),"stderr":"none",
                     "cleanup":{"status":"assigned_job_empty","job_handle_closed":True}}
+            if os.name == "posix":
+                result.update(pid=123, cancelled=False, timed_out=False,
+                              cleanup={"method":"posix_process_group","parent_pid":123,
+                                       "status":"group_absent","parent_exit_confirmed":True})
             ambient={key:"malicious-options" for key in ("JAVA_TOOL_OPTIONS","JDK_JAVA_OPTIONS","_JAVA_OPTIONS","CLASSPATH")}
             with patch.dict(os.environ,ambient), patch("antirea.jvm_frontend.run_logged",return_value=result) as run:
                 self.assertEqual(_run(["java"],root,{"commands":[]},root/"STOP"),"metadata")

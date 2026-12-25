@@ -80,6 +80,87 @@ class ProcessManifestTests(unittest.TestCase):
             if os.name == "nt":
                 self.assertTrue(result["cleanup"]["job_assigned"])
                 self.assertTrue(result["cleanup"]["job_handle_closed"])
+            else:
+                self.assertTrue(process.posix_receipt_clean(result))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group")
+    def test_polling_delivers_all_stdin_to_a_slow_reader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = "입력\n" * 100000
+            code = "import sys,time; time.sleep(.5); sys.stdout.buffer.write(sys.stdin.buffer.read())"
+            result = process.run_logged([sys.executable, "-I", "-S", "-c", code],
+                                        root, root / "slow", timeout=5, stdin=data, cancel_file=root / "STOP")
+            self.assertTrue(process.posix_receipt_clean(result), result)
+            self.assertEqual(result["returncode"], 0)
+            self.assertEqual(Path(result["stdout"]).read_bytes(), data.encode("utf-8"))
+            self.assertEqual({p.name for p in root.iterdir()},
+                             {"slow.stdout.log", "slow.stderr.log", "slow.process.json"})
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group")
+    def test_cancel_during_large_stdin_still_stops_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code = "import pathlib,time; pathlib.Path('STOP').touch(); time.sleep(30)"
+            result = process.run_logged([sys.executable, "-I", "-S", "-c", code],
+                                        root, root / "cancel", timeout=5, stdin="x" * 500000,
+                                        cancel_file=root / "STOP")
+            self.assertTrue(result["cancelled"], result)
+            self.assertFalse(result["timed_out"])
+            self.assertFalse(process.posix_receipt_clean(result))
+            self.assertTrue(result["cleanup"]["parent_exit_confirmed"])
+            self.assertEqual(result["cleanup"]["status"], "group_absent")
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(result["pid"], 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group")
+    def test_posix_timeout_waits_for_group_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = process.run_logged([sys.executable, "-I", "-S", "-c", "import time;time.sleep(30)"],
+                                        root, root / "timeout", timeout=0.25)
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(result["cleanup"]["status"], "group_absent")
+            self.assertTrue(result["cleanup"]["parent_exit_confirmed"])
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(result["pid"], 0)
+            self.assertFalse(process.posix_receipt_clean(result))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS process group lifecycle")
+    def test_macos_normal_parent_exit_cleans_lingering_children(self):
+        code = ("import subprocess,sys; "
+                "p=subprocess.Popen([sys.executable,'-I','-S','-c','import time;time.sleep(30)']); "
+                "print(p.pid,flush=True)")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = process.run_logged([sys.executable, "-I", "-S", "-c", code],
+                                        root, root / "orphan", timeout=5)
+            self.assertEqual(result["returncode"], 0)
+            self.assertTrue(process.worker_cleanup_verified(result), result)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(Path(result["stdout"]).read_text()), 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group")
+    def test_persistent_permission_error_is_not_group_exit(self):
+        child = Mock(pid=123456789)
+        child.poll.return_value = 0
+        with patch.object(os, "killpg", side_effect=[None, PermissionError("probe")]), \
+                patch.object(process.time, "monotonic", side_effect=[0, 4]):
+            receipt = process.stop_tree(child)
+        self.assertEqual(receipt["status"], "group_kill_requested")
+        self.assertIn("PermissionError", receipt["error"])
+
+    def test_posix_receipt_is_bound_to_the_parent_and_actual_group_exit(self):
+        cleanup = {"parent_pid": 9, "parent_exit_confirmed": True,
+                   "method": "posix_process_group", "status": "group_absent"}
+        record = {"pid": 9, "timed_out": False, "cancelled": False, "returncode": 2, "cleanup": cleanup}
+        self.assertTrue(process.posix_receipt_clean(record))
+        for patch in ({"pid": True}, {"returncode": False}, {"cancelled": True}, {"error": "launch"},
+                      {"post_cleanup_wait_error": "wait failed"}, {"cleanup": None}):
+            self.assertFalse(process.posix_receipt_clean(record | patch))
+        for patch in ({"parent_pid": 10}, {"parent_exit_confirmed": False}, {"method": "windows_job"},
+                      {"parent_wait_error": "wait failed"}, {"status": "group_kill_requested"}):
+            self.assertFalse(process.posix_receipt_clean(record | {"cleanup": cleanup | patch}))
 
     @unittest.skipUnless(os.name == "nt", "Windows fallback test")
     def test_failed_job_assignment_is_reported_without_containment_claim(self):

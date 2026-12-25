@@ -8,7 +8,7 @@ same fingerprinted project tree, then EXPLICITLY compiles and runs that managed
 application -- original vs protected -- over an explicit application-sample
 contract, and packages a minimal deployable bundle (generated same-name facade
 classes + bootstrap/NativeCore classes + the unchanged application classes + the
-packaged JNI adapter DLL + the reused pinned protected native core DLL + any
+packaged JNI adapter + the reused pinned protected native core + any
 Kotlin runtime jar actually needed from the pinned toolchain).
 
 It is a distinct, explicit execution step -- never an implicit part of
@@ -16,8 +16,8 @@ plan/build. Only ``jvm_bytecode_native`` (Java or Kotlin) is supported here; any
 other backend is rejected cleanly without touching its routes.
 
 The heavy lifting (facade parsing/generation/checking, byte-preserving caller
-compilation, tamper-evident staging, bounded owned child processes with Windows
-Job cleanup, and the exact deployment packaging) is performed by the owned trusted
+compilation, tamper-evident staging, bounded owned child processes with Windows Job
+or POSIX group cleanup, and the exact deployment packaging) is performed by the owned trusted
 engine module :mod:`antirea.jvm_app_integration`, loaded lazily BY TRUSTED NAME
 only. This module owns the public service contract: it rebinds the existing source
 plan/result/report under the source job lock, recomputes the source toolchain and
@@ -38,7 +38,7 @@ Scope / non-claims (fail closed, never overclaim):
   * Reflection / dynamic name construction cannot be proven absent and is outside
     this contract; no general JVM API, metadata or reflection equivalence is
     claimed, nor downstream Kotlin recompilation of the deployment bundle.
-  * Bounded owned child processes with Windows Job cleanup are cleanup evidence,
+  * Bounded owned child processes with Windows Job or POSIX group cleanup are cleanup evidence,
     not an atomic security sandbox, and process ownership is not a security
     boundary.
   * Sampled functional equivalence over explicit cases only. Performance, defense
@@ -56,10 +56,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import uuid
 
 from .protectors import ProtectorError, _job_lock, _json, _no_links, _read
+from .native_build import MAC_TARGET
+from .process import posix_receipt_clean
 
 
 # The trusted owned engine module, loaded ONLY by this name (no caller path).
@@ -137,6 +140,7 @@ _PREP_META_KEYS = frozenset({"label", "kind", "tool", "cwd",
                              "receipt_path", "receipt_sha256", "stdout_log", "stderr_log"})
 # preparation_commands must hold EXACTLY these four labels, each clean + exit 0.
 _REQUIRED_PREP_LABELS = ("sdk-capture", "cl-adapter", "compile-app", "compile-facade")
+_MAC_PREP_LABELS = ("sdk-capture", "find-clang", "find-ld", "clang-adapter", "compile-app", "compile-facade")
 MAX_COMMAND_RECEIPTS = 2 * MAX_CASES + len(_CONTROL_LABELS)
 MAX_PREP_RECEIPTS = 128
 MAX_RECEIPT_BYTES = 256 * 1024             # bounded read of a persisted process.json
@@ -594,6 +598,8 @@ def _inventory_bundle(engine_report: dict, *, engine_out: Path, artifacts: dict,
     if not isinstance(native_core_rel, str) or not isinstance(jni_adapter_rel, str):
         raise JvmApplicationError("engine deployment native_core/jni_adapter is malformed")
 
+    mac = report.get("project", {}).get("target") == MAC_TARGET
+    allowed = (".class", ".dylib", ".jar") if mac else DEPLOY_SUFFIX_ALLOWLIST
     # Parse + validate the engine file manifest into an exact relpath->pin map.
     manifest = {}
     public_files = []
@@ -607,7 +613,7 @@ def _inventory_bundle(engine_report: dict, *, engine_out: Path, artifacts: dict,
         if norm.startswith("/") or ":" in norm or any(p in ("", ".", "..") for p in norm.split("/")):
             raise JvmApplicationError("engine deployment relative_path is unsafe: " + rel)
         _reserved_guard(norm)
-        if not norm.lower().endswith(DEPLOY_SUFFIX_ALLOWLIST):
+        if not norm.lower().endswith(allowed):
             raise JvmApplicationError("engine deployment file has a non-allowlisted suffix: " + rel)
         if not isinstance(sha, str) or not _HEX64.fullmatch(sha):
             raise JvmApplicationError("engine deployment file pin is not a sha256: " + rel)
@@ -623,6 +629,12 @@ def _inventory_bundle(engine_report: dict, *, engine_out: Path, artifacts: dict,
         allow_set.add(rel.replace("\\", "/"))
     if allow_set != set(manifest):
         raise JvmApplicationError("engine allowlist and file manifest disagree")
+    if mac:
+        native = {rel for rel in manifest if rel.lower().endswith(".dylib")}
+        if native != {native_core_rel, jni_adapter_rel} or len(native) != 2:
+            raise JvmApplicationError("macOS deployment needs exactly the declared native libraries")
+        if manifest[jni_adapter_rel][0] != engine_report.get("staging", {}).get("jni_adapter_sha256"):
+            raise JvmApplicationError("deployed macOS JNI adapter differs from the compiled library")
 
     deploy_dir = Path(os.path.abspath(deploy_path))
     present = _bounded_bundle_dir(deploy_dir, Path(os.path.abspath(engine_out)))
@@ -804,8 +816,8 @@ def _verify_comparison_cases(comparison: dict, cases: list) -> bool:
     return True
 
 
-def _receipt_clean(receipt) -> bool:
-    """STRICT Windows-Job infrastructure-clean predicate over a FULL persisted raw
+def _receipt_clean(receipt, *, mac=False) -> bool:
+    """Require a clean POSIX group on macOS. Otherwise apply the Windows Job predicate over a FULL persisted raw
     process receipt (never flattened fallbacks). An empty/partial receipt is NOT
     clean. Requires: a real positive integer pid and an integer returncode (bool
     rejected for both); ``timed_out``/``cancelled`` exactly False; no ``error`` or
@@ -814,6 +826,8 @@ def _receipt_clean(receipt) -> bool:
     True, active_after exactly int 0, status=assigned_job_empty, job_handle_closed
     True). A non-zero returncode is still clean -- fail-closed controls run cleanly
     yet exit non-zero; the caller checks returncode semantics separately."""
+    if mac:
+        return posix_receipt_clean(receipt)
     if not isinstance(receipt, dict):
         return False
     pid = receipt.get("pid")
@@ -900,7 +914,7 @@ def _read_stdout_log(path, engine_out: Path, label: str) -> bytes:
     return data
 
 
-def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list) -> dict:
+def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list, mac=False) -> dict:
     """Authoritative, log/receipt-based verification of the child evidence.
 
     Independently proves -- never from returned booleans alone -- that:
@@ -919,8 +933,8 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list) -> d
         and the persisted returncodes equal the expected exit status;
       * each of the four controls ran infrastructure-clean yet exited NON-ZERO
         (the protected app fails closed with a missing/unset core or adapter);
-      * ``preparation_commands`` holds EXACTLY the four labels sdk-capture,
-        cl-adapter, compile-app, compile-facade, each a clean pinned receipt with
+      * ``preparation_commands`` holds the exact labels for the planned platform,
+        each a clean pinned receipt with
         returncode EXACTLY int 0 (missing/unknown/duplicate or any nonzero exit
         fails).
     Never raises; returns ``{authentic, infra_failures, cancellations,
@@ -1055,7 +1069,7 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list) -> d
             clean_ok = False
         if parsed.get("cancelled") is True:
             cancellations.append(lbl)
-        if not _receipt_clean(parsed):
+        if not _receipt_clean(parsed, mac=mac):
             clean_ok = False
             miss(lbl, "persisted receipt is not infrastructure-clean")
         receipts[lbl] = parsed
@@ -1093,7 +1107,7 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list) -> d
             controls_ok = False
             continue
         rc = parsed.get("returncode")
-        if isinstance(rc, bool) or not isinstance(rc, int) or rc == 0:
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc == 0 or (mac and rc < 0):
             controls_ok = False
             miss(lbl, "fail-closed control did not exit non-zero")
     note("controls_fail_closed", controls_ok)
@@ -1124,7 +1138,7 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list) -> d
             prep_dups.add(lbl)
             continue
         prep_map[lbl] = entry
-    required_prep = set(_REQUIRED_PREP_LABELS)
+    required_prep = set(_MAC_PREP_LABELS if mac else _REQUIRED_PREP_LABELS)
     prep_present = set(prep_map)
     prep_unknown = sorted(prep_present - required_prep)
     prep_missing = sorted(required_prep - prep_present)
@@ -1153,7 +1167,7 @@ def _verify_child_evidence(engine_report, *, engine_out: Path, cases: list) -> d
             prep_ok = False
         if parsed.get("cancelled") is True:
             cancellations.append(lbl)
-        if not _receipt_clean(parsed):
+        if not _receipt_clean(parsed, mac=mac):
             prep_ok = False
             miss(lbl, "preparation receipt is not infrastructure-clean")
         rc = parsed.get("returncode")
@@ -1205,6 +1219,14 @@ def _launch_instructions(bundle: dict, cases) -> list:
     example = _example_args(cases)
     example_str = " ".join('"%s"' % a for a in example) if example else "<app-defined arguments>"
     classpath = os.pathsep.join(bundle["classpath_entries"])
+    if bundle["native_core"].endswith(".dylib"):
+        return [
+            "cd " + shlex.quote(bundle["path"]),
+            'export %s="$PWD"/%s' % (NATIVE_CORE_ENV, shlex.quote(bundle["native_core"])),
+            'export %s="$PWD"/%s' % (JNI_ADAPTER_ENV, shlex.quote(bundle["jni_adapter"])),
+            shlex.join(["java", "-cp", classpath, bundle["main_class"], *example]),
+            "The example uses the first application case. Both native libraries are required.",
+        ]
     return [
         "Run the protected application from the deployment bundle directory: " + bundle["path"],
         "Bind the native core and JNI adapter to the bundled DLLs (absolute paths):",
@@ -1416,7 +1438,7 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
                 "Native core is the reused pinned producer artifact re-verified from disk, not a fresh build.",
                 "Facade classes keep original core class identities; original class BYTES/helper bodies are not shipped.",
                 "No reflection/metadata/general JVM API equivalence or downstream recompilation is claimed.",
-                "Bounded owned child processes with Windows Job cleanup; cleanup is not an atomic sandbox.",
+                "Child cleanup checks cover the Windows Job or POSIX process group only.",
                 "Sampled functional equivalence over explicit cases; performance/defense/attack not_evaluated.",
             ],
         }
@@ -1489,7 +1511,8 @@ def integrate_source_application(service, plan_id, integration_spec_path, contra
             # alone): exact command coverage, full clean pinned receipts, original-
             # vs-protected observations read from the captured logs, four fail-closed
             # controls, and clean pinned preparation receipts.
-            child_evidence = _verify_child_evidence(engine_report, engine_out=engine_out, cases=cases)
+            child_evidence = _verify_child_evidence(engine_report, engine_out=engine_out, cases=cases,
+                                                    mac=inspection.get("target") == MAC_TARGET)
         try:
             plan_unchanged = _digest(_read(plan_file, MAX_PROJECT_BYTES)) == plan_file_sha
         except Exception:

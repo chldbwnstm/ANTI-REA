@@ -8,11 +8,15 @@ version = "1.1.0"
 description = "Pure-Rust and multi-language binary protection engine against AI-assisted reverse engineering"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
-dependencies = []
+dependencies = ["PyYAML>=6", "pydantic>=2,<3"]
+
+[project.optional-dependencies]
+assurance = ["cryptography>=43"]
 
 [project.scripts]
 anti-rea = "antirea.defense_mcp:main"
 anti-rea-defense = "antirea.defense_mcp:main"
+anti-rea-assurance = "antirea.assurance:main"
 
 [tool.setuptools.packages.find]
 include = ["antirea*"]
